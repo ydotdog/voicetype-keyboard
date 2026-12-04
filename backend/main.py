@@ -1379,18 +1379,25 @@ def release_credit_reservation(conn: Any, *, reservation_id: str, user_id: str) 
     execute(conn, "DELETE FROM credit_reservations WHERE id = ? AND user_id = ?", (reservation_id, user_id))
 
 
-def extend_credit_reservation(conn: Any, *, reservation_id: str, user_id: str, amount_usd_micros: int) -> bool:
-    """Adds to an existing hold. False when the hold is gone because a newer attempt released it."""
+def extend_credit_reservation(conn: Any, *, reservation_id: str, user_id: str, amount_usd_micros: int,
+                              required_usd_micros: int) -> Optional[int]:
+    """Adds up to amount_usd_micros to an existing hold and returns what was added.
+
+    A balance short of the amount gives what it has, and that must be at least
+    required_usd_micros. None when the hold is gone because a newer attempt released it.
+    """
     lock_user(conn, user_id)
     clear_expired_credit_reservations(conn)
     if not execute(conn, "SELECT 1 FROM credit_reservations WHERE id = ? AND user_id = ?",
                    (reservation_id, user_id)).fetchone():
-        return False
-    if balance_for_user(conn, user_id) < amount_usd_micros:
-        raise HTTPException(status_code=402, detail=f"Insufficient credit. Need at least {format_credits(amount_usd_micros)}.")
-    execute(conn, "UPDATE credit_reservations SET amount_usd_micros = amount_usd_micros + ? WHERE id = ? AND user_id = ?",
-            (amount_usd_micros, reservation_id, user_id))
-    return True
+        return None
+    added = max(0, min(amount_usd_micros, balance_for_user(conn, user_id)))
+    if added < required_usd_micros:
+        raise HTTPException(status_code=402, detail=f"Insufficient credit. Need at least {format_credits(required_usd_micros)}.")
+    if added:
+        execute(conn, "UPDATE credit_reservations SET amount_usd_micros = amount_usd_micros + ? WHERE id = ? AND user_id = ?",
+                (added, reservation_id, user_id))
+    return added
 
 
 def apple_signin_private_key_pem() -> str:
@@ -2896,13 +2903,17 @@ def active_realtime_sessions() -> int:
     return sum(1 for session in _realtime_sessions.values() if not session["stopped"])
 
 
+def stoppable_realtime_sessions(user_id: str, request_key: Optional[str] = None) -> list[dict[str, Any]]:
+    """The live session for one recording, or each of the user's sessions still recording."""
+    return [
+        session for session in _realtime_sessions.values()
+        if session["user_id"] == user_id and not session["stopped"]
+        and (session["request_key"] == request_key if request_key else not session["committed"])
+    ]
+
+
 def stop_realtime_sessions(user_id: str, request_key: Optional[str] = None) -> None:
-    """Ends the live session for one recording, or each of the user's sessions still recording."""
-    for session in list(_realtime_sessions.values()):
-        if session["user_id"] != user_id or session["stopped"]:
-            continue
-        if (session["request_key"] != request_key) if request_key else session["committed"]:
-            continue
+    for session in stoppable_realtime_sessions(user_id, request_key):
         session["stopped"] = True
         session["relay"].stop(realtime.superseded_error())
 
@@ -2993,9 +3004,9 @@ async def open_realtime_session(websocket: WebSocket, user: dict[str, Any]) -> d
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request_key):
         raise realtime.RealtimeError("invalid_request", 400, "Invalid transcription request key.")
     model, language, context = await realtime_start_options(websocket)
-    # One recording at a time: a new clip ends the user's earlier ones still recording.
-    stop_realtime_sessions(user_id)
-    if active_realtime_sessions() >= MAX_CONCURRENT_REALTIME_SESSIONS:
+    # A new clip ends the user's earlier ones still recording, so they leave room for it.
+    # They are stopped only once this clip is accepted: a refused start leaves them recording.
+    if active_realtime_sessions() - len(stoppable_realtime_sessions(user_id)) >= MAX_CONCURRENT_REALTIME_SESSIONS:
         raise realtime.RealtimeError("busy", 503, "Live transcription is busy. Upload the recording instead.",
                                      retry_after=3)
     provider = provider_store.current()
@@ -3021,10 +3032,12 @@ async def open_realtime_session(websocket: WebSocket, user: dict[str, Any]) -> d
             )
     except HTTPException as exc:
         raise realtime_http_error(exc) from None
+    # One recording at a time.
+    stop_realtime_sessions(user_id)
     session: dict[str, Any] = {
         "id": str(uuid.uuid4()), "user_id": user_id, "request_key": request_key, "model": model,
         "languages": context["languages"], "reservation_id": reservation_id, "held": hold,
-        "provider_account_id": provider.account_id, "committed": False, "stopped": False,
+        "provider_account_id": provider.account_id, "committed": False, "stopped": False, "holds_all_credit": False,
     }
     session["relay"] = realtime.RealtimeRelay(
         websocket, model=model, upstream_url=realtime.realtime_url(provider.base_url), api_key=provider.api_key,
@@ -3042,23 +3055,31 @@ async def open_realtime_session(websocket: WebSocket, user: dict[str, Any]) -> d
 
 
 async def extend_realtime_hold(session: dict[str, Any], seconds: float) -> None:
-    """Keeps the credit hold ahead of the audio sent to the provider, about a minute at a time."""
-    needed = realtime_cost(session["model"], seconds + REALTIME_HOLD_AHEAD_SECONDS)
-    if needed <= session["held"]:
+    """Keeps the credit hold ahead of the audio sent to the provider, about a minute at a time.
+
+    A balance that cannot cover another minute is held whole, and the recording
+    goes on until the audio sent would cost more than is held.
+    """
+    model, held = session["model"], session["held"]
+    owed = realtime_cost(model, seconds, minimum=False)
+    needed = realtime_cost(model, seconds + REALTIME_HOLD_AHEAD_SECONDS)
+    if needed <= held or (session["holds_all_credit"] and owed <= held):
         return
-    extra = max(realtime_cost(session["model"], 60), needed - session["held"])
+    wanted = max(realtime_cost(model, 60), needed - held)
     try:
         with db() as conn:
-            extended = extend_credit_reservation(conn, reservation_id=session["reservation_id"],
-                                                 user_id=session["user_id"], amount_usd_micros=extra)
+            added = extend_credit_reservation(conn, reservation_id=session["reservation_id"],
+                                              user_id=session["user_id"], amount_usd_micros=wanted,
+                                              required_usd_micros=max(0, owed - held))
     except HTTPException as exc:
         if exc.status_code == 402:
             raise realtime.RealtimeError("credit_exhausted", 402, "Your credit ran out during this recording.") from None
         raise realtime_http_error(exc) from None
-    if not extended:
+    if added is None:
         # An upload of this recording took over and released the hold.
         raise realtime.superseded_error()
-    session["held"] += extra
+    session["held"] += added
+    session["holds_all_credit"] = added < wanted
 
 
 async def mark_realtime_committed(session: dict[str, Any]) -> None:

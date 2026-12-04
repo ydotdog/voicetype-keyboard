@@ -93,7 +93,7 @@ App 继续访问原来的 `https://voicetype.y.dog`，无须用户升级。更�
   - App 先发 JSON `{"type":"start","format":"pcm_s16le_24000_mono", "model", "language", "preferred_languages", "vocabulary"}`（提示字段与上传表单相同，都是字符串），然后每 100 ms 发一帧二进制 PCM（24 kHz 单声道 16 位，4,800 字节）。停止时发 `{"type":"commit","audio_seconds":…}`，取消时发 `{"type":"cancel"}`。
   - 服务端发 `ready`（`session_id`、`model`、`text_timing`、`credit_units_per_minute`）、`partial`（到目前为止的文字，最多 500 字，带 `truncated`）、`done`（与上传接口相同的结果）或 `error`（`status`、`code`、`detail`，可能带 `retry_after`），然后关闭连接。
 - 计费（运营者决定：按实时价收费；失败和取消的成本由用户承担；不申请零数据保留）：
-  - 开始时预留 1 分钟费用（至少 20,000 credits），之后约每分钟追加一次，始终比已发送的音频多留 15 秒。余额不够开始时返回 `insufficient_credit`，中途用完返回 `credit_exhausted`。
+  - 开始时预留 1 分钟费用（至少 20,000 credits），之后约每分钟追加一次，始终比已发送的音频多留 15 秒；余额不够追加一分钟时预留剩下的全部。余额不够开始时返回 `insufficient_credit`，中途用完返回 `credit_exhausted`。
   - 完成：按发送的音频秒数扣一次，结果写入 History 和账单，`model` 是实时模型。同一个 key 再上传时直接返回这条结果，不重复扣费。
   - 取消、App 断开、App 发来格式不对的消息（`protocol_error`）、供应商错误、超时、余额用完等没有完成的会话：已发给 OpenAI 的音频按 Live 价格扣费，账单描述为 `<模型> live transcription (unfinished)`，不保存文字。只有 `no_speech`、`server_restarting`（服务端收到停止信号之后才算）、`internal_error` 不扣费。
   - Live 没有完成时，App 用同一个 key 上传录音，按 Upload model 再扣一次，这段录音两次都计费。
@@ -123,7 +123,7 @@ App 继续访问原来的 `https://voicetype.y.dog`，无须用户升级。更�
   - Live 会话保存在进程内，只支持单个 backend 实例。启动时删除所有 `kind = 'realtime'` 的预留和没有完成的 Live request key，不扣费。
   - 进程收到 SIGTERM 或 SIGINT 后，uvicorn 以 1012 关闭 WebSocket，服务端记为 `server_restarting`，不扣费，App 改为上传（服务端还没恢复时录音保存在 History）。没有收到停止信号时，App 自己发来的 1012 按 App 断开（`disconnected`）扣费。镜像用 `sh -c` 启动 uvicorn：容器里 1 号进程是 `sh`，uvicorn 是它的子进程，Docker 发的 SIGTERM 传不到 uvicorn（2026-11-20 部署时实测：旧容器收到 SIGTERM 后继续运行，发布脚本等满 150 秒后把它强制停止，退出码 137）。所以目前停止或重新创建 backend 都要等到 Docker 强制停止（默认 10 秒）：等待期间旧进程照常接收请求，之后连接直接断开，进行中的 Live 会话收不到 1012，启动清理后不扣费。被强制停止的上传也不扣费，但预留和 request key 留在数据库里：同一个 key 重试先收到 409，处理租约（`TRANSCRIPTION_PROCESSING_LEASE_SECONDS`，默认 300 秒）过后才重新转写并释放旧预留；没有重试时，预留在 `CREDIT_RESERVATION_TTL_SECONDS`（默认 1800 秒）后过期。把启动命令改成 `exec uvicorn` 才能让上面的正常关闭生效，尚未修改，见 [RELEASE_30_BACKEND.zh-CN.md](RELEASE_30_BACKEND.zh-CN.md)。
   - Caddy 的 `reverse_proxy backend:8080` 自动转发 WebSocket 升级，`encode` 不处理 WebSocket，线上 Caddyfile 无须修改，但尚未在线上实测。Caddy reload 默认立即关闭已升级的连接（`stream_close_delay` 默认 0）：服务端看到 App 断开，按已发送音频扣费，App 再上传。所以 reload Caddy 也宜避开有 Live 会话的时候。
-  - 服务端用 `websockets` 包连接 OpenAI，uvicorn 也用它处理 App 的 WebSocket（`uvicorn[standard]` 自带，线上 websockets 17.1）。部署后确认：
+  - 服务端用 `websockets` 包连接 OpenAI，uvicorn 也用它处理 App 的 WebSocket（`requirements.txt` 固定为线上的 17.1；`realtime.py` 需要 13 以上，`uvicorn[standard]` 只要求 10.4 以上）。部署后确认：
 
     ```sh
     cd /opt/voicetype/app

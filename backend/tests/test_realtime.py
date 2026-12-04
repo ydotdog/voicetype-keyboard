@@ -556,22 +556,26 @@ def test_first_minute_must_be_affordable(tmp_path, monkeypatch):
     assert provider.connections == []
 
 
-def test_session_ends_when_credit_runs_out_and_pays_for_the_audio_sent(tmp_path, monkeypatch):
+def test_session_uses_all_the_credit_before_it_runs_out(tmp_path, monkeypatch):
     main = load_realtime_main(tmp_path, monkeypatch)
     provider = use_provider(monkeypatch, FakeProvider())
-    # The first minute's hold covers one second; the next second needs more than is left.
-    monkeypatch.setattr(main, "REALTIME_HOLD_AHEAD_SECONDS", 59)
+    monkeypatch.setattr(realtime, "INGEST_BURST_SECONDS", 120)
+    # The first minute is held at the start; what is left pays for less than another minute.
+    credit = 30_000
+    frames = next(n for n in range(1, 1200) if main.realtime_cost(LIVE, (n + 1) / 10, minimum=False) > credit)
+    assert frames > 600
     with TestClient(main.app) as client:
         alice = auth(client, "alice")
-        fund(client, alice, 40_000)
+        fund(client, alice, credit)
         with connect(client, alice) as ws:
             ready = begin(ws)
-            send_frames(ws, (LOUD,) * 15)
-            messages, code = read_until_close(ws)
+            send_frames(ws, (LOUD,) * (frames + 5))
+            messages, code = read_until_close(ws, timeout=30)
     assert (messages[-1], code) == ({"type": "error", "status": 402, "code": "credit_exhausted",
                                      "detail": "Your credit ran out during this recording."}, 1008)
-    assert provider.session.audio_bytes == 48_000
-    assert ledger(main) == ([(-487, f"realtime:{ready['session_id']}")], NO_ROWS)
+    assert provider.session.audio_bytes == frames * FRAME
+    cost = main.realtime_cost(LIVE, frames / 10, minimum=False)
+    assert ledger(main) == ([(-cost, f"realtime:{ready['session_id']}")], NO_ROWS)
 
 
 def test_busy_server_sends_the_app_to_upload(tmp_path, monkeypatch):
@@ -1060,6 +1064,29 @@ def test_new_clip_ends_the_one_still_recording(tmp_path, monkeypatch):
     assert sorted(debits) == sorted([(-487, f"realtime:{first_ready['session_id']}"),
                                      (-487, f"transcription:{done['id']}")])
     assert counts == ONE_CLIP
+
+
+@pytest.mark.parametrize("credit, key, refusal", [
+    (1_000_000, "clip-0", {"type": "error", "status": 409, "code": "key_used",
+                           "detail": "This request key was already used. Upload the recording instead."}),
+    (40_000, "clip-2", {"type": "error", "status": 402, "code": "insufficient_credit",
+                        "detail": "Insufficient credit. Need at least 29,144 credits."}),
+])
+def test_refused_clip_leaves_the_one_still_recording(tmp_path, monkeypatch, credit, key, refusal):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    use_provider(monkeypatch, FakeProvider())
+    use_upload_provider(monkeypatch, main)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice, credit)
+        assert transcribe_key(client, alice, "clip-0").status_code == 200
+        with connect(client, alice, key="clip-1") as first:
+            begin(first)
+            with connect(client, alice, key=key) as second:
+                start(second)
+                assert read_until_close(second) == ([refusal], 1008)
+            messages, code = record_clip(first)
+    assert (messages[-1]["type"], code) == ("done", 1000)
 
 
 def test_new_clip_leaves_a_committed_one_to_finish(tmp_path, monkeypatch):
