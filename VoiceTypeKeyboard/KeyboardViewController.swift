@@ -50,6 +50,19 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private var isKeyboardVisible = false
     private var activeDocumentIdentifier: UUID?
     private var insertionDocumentIdentifier: UUID?
+    /// Records and transcribes inside the keyboard when the app isn't holding
+    /// the microphone for it.
+    private var localDictation: KeyboardLocalDictation?
+    /// The field a clip recorded here is typed into. Cleared when the user
+    /// moves to another field, so the text then only goes to History.
+    private var localInsertionDocumentIdentifier: UUID?
+    /// When a press on the main control started a clip. A press held past
+    /// `holdToTalkThreshold` ends the clip on release; a quick tap leaves it
+    /// recording until the next tap.
+    private var pressStartedClipAt: TimeInterval?
+    /// The user let go before the app confirmed the clip had started.
+    private var stopsClipOnceStarted = false
+    var holdToTalkThreshold: TimeInterval = 0.4
     private var keyboardHeightConstraint: NSLayoutConstraint?
     private var helperHeightConstraint: NSLayoutConstraint?
 
@@ -82,6 +95,29 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         }
     }
 
+    /// What recording inside the keyboard runs on. Tests substitute their own.
+    func makeLocalDictationEnvironment() -> KeyboardLocalDictation.Environment {
+        .live
+    }
+
+    private var localPhase: KeyboardLocalDictation.Phase {
+        localDictation?.phase ?? .idle
+    }
+
+    /// The app is holding the microphone for the keyboard, or working on a
+    /// clip it recorded. The keyboard then dictates through the app.
+    private var isAppSessionActive: Bool {
+        viewModel.isKeyboardReady || viewModel.isKeyboardRecording || viewModel.isTranscribing
+    }
+
+    /// The keyboard records by itself: a clip is under way here, or one can
+    /// start. Otherwise the main control is the link that opens the app.
+    private var dictatesLocally: Bool {
+        guard hasFullAccess, !isAppSessionActive, pendingAction == nil else { return false }
+        if localPhase != .idle { return true }
+        return !viewModel.isRecording && localDictation?.isAvailable == true
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         // The big VoiceType control is the dictation key. Declaring it hides
@@ -102,6 +138,11 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             }
         }
         setupKeyboard()
+        let dictation = KeyboardLocalDictation(environment: makeLocalDictationEnvironment())
+        dictation.hostView = view
+        dictation.onChange = { [weak self] in self?.updateUI() }
+        dictation.onOutcome = { [weak self] in self?.finishLocalClip($0) }
+        localDictation = dictation
         refreshKeyboardState()
     }
 
@@ -146,6 +187,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         // finished later cannot land in another app's text field.
         clearAutoInsert()
         setPendingAction(nil)
+        pressStartedClipAt = nil
+        stopsClipOnceStarted = false
+        localInsertionDocumentIdentifier = nil
+        localDictation?.keyboardWillDisappear()
     }
 
     private func applyKeyboardAppearanceOverride() {
@@ -294,7 +339,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         actionControl.translatesAutoresizingMaskIntoConstraints = false
         actionControl.layer.cornerCurve = .continuous
         actionControl.layer.cornerRadius = 24
-        actionControl.addTarget(self, action: #selector(actionTapped), for: .touchUpInside)
+        actionControl.addTarget(self, action: #selector(actionPressed), for: .touchDown)
+        actionControl.addTarget(self, action: #selector(actionReleasedInside), for: .touchUpInside)
+        actionControl.addTarget(self, action: #selector(actionReleasedOutside), for: [.touchUpOutside, .touchCancel])
         installActionPressFeedback(on: actionControl)
         actionControl.isAccessibilityElement = true
         actionControl.accessibilityTraits = .button
@@ -483,8 +530,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func refreshOpenAppActivation() {
-        guard hasFullAccess, !viewModel.isKeyboardReady, !viewModel.isKeyboardRecording,
-              !viewModel.isTranscribing, pendingAction == nil else {
+        guard hasFullAccess, !isAppSessionActive, pendingAction == nil, !dictatesLocally else {
             issuedActivationURLs.forEach { KeyboardMicActivationStore.shared.revoke($0) }
             issuedActivationURLs.removeAll()
             keyboardActivationURL = nil
@@ -636,8 +682,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private var shouldShowLiveWaveform: Bool {
-        isKeyboardVisible && hasFullAccess && viewModel.isKeyboardRecording
-            && viewModel.recordingState.isRecording && pendingAction != .stoppingClip
+        guard isKeyboardVisible, hasFullAccess else { return false }
+        if localPhase == .recording { return true }
+        return viewModel.isKeyboardRecording && viewModel.recordingState.isRecording && pendingAction != .stoppingClip
     }
 
     private func syncWaveformMotionMode() {
@@ -715,15 +762,19 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     @discardableResult
     private func ingestLatestWaveformSample(allowInitialStep: Bool) -> Bool {
-        let state = viewModel.recordingState
-        guard let sample = RecordingAudioLevelStore.latest(for: state.sessionID) else {
+        // A clip recorded here is measured here; the app publishes the level
+        // of a clip it records.
+        let latest = localPhase == .recording
+            ? localDictation?.levelSample
+            : RecordingAudioLevelStore.latest(for: viewModel.recordingState.sessionID)
+        guard let sample = latest else {
             // A stalled producer must not leave a frozen "live" sound signal.
             resetWaveform()
             return false
         }
-        if waveSessionID != state.sessionID {
+        if waveSessionID != sample.sessionID {
             resetWaveform()
-            waveSessionID = state.sessionID
+            waveSessionID = sample.sessionID
         }
         guard waveUpdatedAt != sample.sampledAt else { return true }
         waveUpdatedAt = sample.sampledAt
@@ -748,7 +799,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         waveSessionID = nil
         waveUpdatedAt = nil
         waveformView.reset()
-        if viewModel.isKeyboardRecording && pendingAction != .stoppingClip && hasFullAccess {
+        let isRecordingClip = localPhase == .recording
+            || (viewModel.isKeyboardRecording && pendingAction != .stoppingClip)
+        if isRecordingClip && hasFullAccess {
             actionControl.layer.borderColor = palette.live.withAlphaComponent(0.22)
                 .resolvedColor(with: traitCollection).cgColor
         }
@@ -780,6 +833,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         applyKeyboardAppearanceOverride()
         updateReturnKey()
         clearResolvedPendingAction()
+        stopClipHeldThroughStart()
         showUnseenFailureNotice()
         updateUI()
         guard hasFullAccess, !viewModel.isRecording, let insertionDocumentIdentifier else { return }
@@ -808,6 +862,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             clearAutoInsert()
             stopDeleteRepeat()
             setPendingAction(nil)
+            localInsertionDocumentIdentifier = nil
         }
         activeDocumentIdentifier = identifier
     }
@@ -859,7 +914,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             hasFullAccess: hasFullAccess,
             hasDocumentContext: activeDocumentIdentifier != nil,
             showsPaste: clipboardHasText,
-            notice: actionNotice?.text
+            notice: actionNotice?.text,
+            localPhase: localPhase,
+            dictatesLocally: dictatesLocally
         )
         guard force || uiState != renderedUIState else { return }
         renderedUIState = uiState
@@ -871,13 +928,17 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
         let hasDocumentContext = activeDocumentIdentifier != nil
         let canUseBridge = viewModel.isKeyboardReady && hasFullAccess
-        let microphoneOff = hasFullAccess && !viewModel.isKeyboardReady
-            && !viewModel.isKeyboardRecording && !viewModel.isTranscribing && pendingAction == nil
+        let dictatesLocally = uiState.dictatesLocally
+        let localPhase = uiState.localPhase
+        let microphoneOff = hasFullAccess && !isAppSessionActive && pendingAction == nil && !dictatesLocally
         openAppController?.view.isHidden = !microphoneOff
         actionControl.isHidden = microphoneOff
-        let needsDocument = hasFullAccess && (viewModel.isKeyboardReady || viewModel.isKeyboardRecording)
-        actionControl.isEnabled = pendingAction == nil && (!viewModel.isTranscribing || !hasFullAccess)
-            && (!needsDocument || hasDocumentContext) && !microphoneOff
+        let needsDocument = hasFullAccess
+            && (viewModel.isKeyboardReady || viewModel.isKeyboardRecording || (dictatesLocally && localPhase == .idle))
+        let isBusy = pendingAction != nil || (viewModel.isTranscribing && hasFullAccess) || localPhase == .transcribing
+        // A finger still holding the control must be able to let go of it.
+        actionControl.isEnabled = pressStartedClipAt != nil
+            || (!isBusy && (!needsDocument || hasDocumentContext) && !microphoneOff)
         returnButton.isEnabled = hasDocumentContext
         deleteButton.isEnabled = hasDocumentContext
         pasteButton.isEnabled = hasDocumentContext
@@ -894,15 +955,15 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         actionControl.accessibilityHint = helperText
         if !hasFullAccess {
             setStatusAction(systemName: "gearshape", title: "Enable Access", accessibilityLabel: "Show Full Access instructions", tintColor: palette.inkSoft)
-        } else if pendingAction == .startingClip {
+        } else if pendingAction == .startingClip || localPhase == .starting {
             setStatusAction(systemName: "mic.fill", title: "Starting", accessibilityLabel: "Starting recording", tintColor: palette.live)
-        } else if pendingAction == .stoppingClip {
+        } else if pendingAction == .stoppingClip || localPhase == .transcribing {
             // The moment the user taps Stop we leave the recording look behind and
             // show the processing state, even before the app confirms. Long clips
             // can take a while to transcribe, so the user must never be left
             // staring at the "recording" wave wondering if it is still capturing.
             setStatusAction(systemName: "waveform", title: "Transcribing", accessibilityLabel: "Transcribing", tintColor: palette.live)
-        } else if viewModel.isKeyboardRecording {
+        } else if viewModel.isKeyboardRecording || localPhase == .recording {
             setStatusAction(title: "", accessibilityLabel: "Tap to finish recording", tintColor: palette.live, showsWave: true)
         } else if viewModel.isTranscribing {
             setStatusAction(systemName: "waveform", title: "Transcribing", accessibilityLabel: "Transcribing", tintColor: palette.live)
@@ -917,7 +978,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
             if !hasFullAccess {
                 actionControl.accessibilityLabel = "Enable Full Access for VoiceType Keyboard"
-            } else if viewModel.isKeyboardReady {
+            } else if viewModel.isKeyboardReady || dictatesLocally {
                 actionControl.accessibilityLabel = "Tap to speak"
             } else {
                 actionControl.accessibilityLabel = "Microphone off"
@@ -928,8 +989,13 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     /// A preview only. The keyboard inserts nothing until the app publishes the
     /// final, corrected text as `latest`, and the app clears this text first.
     private func updatePartialPreview() {
-        let text = hasFullAccess && (viewModel.isKeyboardRecording || viewModel.isTranscribing)
-            ? viewModel.partialTranscript : ""
+        let text: String
+        if localPhase != .idle {
+            text = localDictation?.partialText ?? ""
+        } else {
+            text = hasFullAccess && (viewModel.isKeyboardRecording || viewModel.isTranscribing)
+                ? viewModel.partialTranscript : ""
+        }
         guard (promptLabel.text ?? "") != text else { return }
         promptLabel.text = text
         promptLabel.accessibilityValue = text
@@ -963,10 +1029,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func defaultHelperText(canUseBridge: Bool, pendingAction: PendingKeyboardAction?) -> String {
-        if pendingAction == .startingClip {
+        if pendingAction == .startingClip || localPhase == .starting {
             return "Starting clip..."
         }
-        if pendingAction == .stoppingClip {
+        if pendingAction == .stoppingClip || localPhase == .transcribing {
             return "Processing audio..."
         }
         if !hasFullAccess {
@@ -975,7 +1041,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         if activeDocumentIdentifier == nil {
             return "Tap a text field to use VoiceType."
         }
-        if viewModel.isKeyboardRecording {
+        if viewModel.isKeyboardRecording || localPhase == .recording {
             return "Recording. Tap to finish."
         }
         if viewModel.isTranscribing {
@@ -984,14 +1050,129 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         if canUseBridge {
             return ""
         }
+        if dictatesLocally {
+            return "Tap to speak, or hold and let go when you're done."
+        }
         return "Open VoiceType from your Home Screen and tap Turn on keyboard mic."
+    }
+
+    // MARK: Press and hold, or tap
+
+    /// Pressing starts a clip straight away, so holding the control and
+    /// letting go dictates in one gesture. A quick tap still toggles.
+    @objc private func actionPressed() {
+        pressStartedClipAt = nil
+        stopsClipOnceStarted = false
+        updateDocumentContext()
+        viewModel.refresh()
+        clearResolvedPendingAction()
+        guard hasFullAccess, pendingAction == nil, localPhase == .idle,
+              !viewModel.isKeyboardRecording, !viewModel.isTranscribing,
+              viewModel.isKeyboardReady || dictatesLocally else { return }
+        noticeClearTask?.cancel()
+        actionNotice = nil
+        if startClip() { pressStartedClipAt = ProcessInfo.processInfo.systemUptime }
+        updateUI()
+    }
+
+    @objc private func actionReleasedInside() {
+        actionReleased(inside: true)
+    }
+
+    @objc private func actionReleasedOutside() {
+        actionReleased(inside: false)
+    }
+
+    private func actionReleased(inside: Bool) {
+        guard let startedAt = pressStartedClipAt else {
+            // No press began a clip: a tap that stops one, an accessibility
+            // activation, or a state where there is nothing to start.
+            if inside { actionTapped() }
+            return
+        }
+        pressStartedClipAt = nil
+        if ProcessInfo.processInfo.systemUptime - startedAt >= holdToTalkThreshold {
+            stopClip()
+        }
+        updateUI(force: true)
+    }
+
+    /// The app confirms a start a moment after it is asked. A user who has
+    /// already let go by then gets the stop they asked for.
+    private func stopClipHeldThroughStart() {
+        guard stopsClipOnceStarted else { return }
+        if viewModel.isKeyboardRecording, pendingAction == nil {
+            stopsClipOnceStarted = false
+            stopClip()
+        } else if pendingAction != .startingClip {
+            stopsClipOnceStarted = false
+        }
+    }
+
+    @discardableResult
+    private func startClip() -> Bool {
+        if viewModel.isKeyboardReady {
+            guard armAutoInsert() else { return false }
+            setPendingAction(.startingClip)
+            RecordingBridgeStore.requestStartClip()
+            return true
+        }
+        guard dictatesLocally, localPhase == .idle, let identifier = activeDocumentIdentifier,
+              localDictation?.start() == true else { return false }
+        localInsertionDocumentIdentifier = identifier
+        return true
+    }
+
+    private func stopClip() {
+        if localPhase == .starting || localPhase == .recording {
+            // The text follows the field where the user finished the clip.
+            updateDocumentContext()
+            localInsertionDocumentIdentifier = activeDocumentIdentifier
+            localDictation?.finish()
+        } else if pendingAction == .startingClip {
+            stopsClipOnceStarted = true
+        } else if viewModel.isKeyboardRecording, pendingAction == nil {
+            guard armAutoInsert() else { return }
+            setPendingAction(.stoppingClip)
+            updateUI(force: true)
+            // Re-arm here: the armed state is cleared whenever the keyboard
+            // disappears, so the transcript follows the field where the user
+            // actually finished the clip.
+            RecordingBridgeStore.requestStopClip()
+        }
+    }
+
+    private func finishLocalClip(_ outcome: KeyboardLocalDictation.Outcome) {
+        let target = localInsertionDocumentIdentifier
+        localInsertionDocumentIdentifier = nil
+        pressStartedClipAt = nil
+        switch outcome {
+        case let .transcript(text):
+            // Only into the field the clip was finished in. Anywhere else the
+            // text is in History, where the user can copy it.
+            if let target, let identifier = visibleDocumentIdentifier(),
+               identifier == target, identifier == activeDocumentIdentifier {
+                textDocumentProxy.insertText(text)
+            }
+        case .discarded:
+            break
+        case .noSpeech:
+            showNotice("No speech detected — nothing charged", for: 4)
+        case let .failed(message):
+            showNotice(message, for: 4)
+        case .captureUnavailable:
+            // The main control turns back into the link that opens the app.
+            showNotice("Couldn't record here. Tap the mic to open VoiceType.", for: 4)
+        }
+        refreshKeyboardState()
     }
 
     @objc private func actionTapped() {
         updateDocumentContext()
         viewModel.refresh()
         clearResolvedPendingAction()
-        guard pendingAction == nil, !viewModel.isTranscribing || !hasFullAccess else {
+        guard pendingAction == nil, !viewModel.isTranscribing || !hasFullAccess,
+              localPhase != .transcribing || !hasFullAccess else {
             updateUI()
             return
         }
@@ -1000,18 +1181,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         if !hasFullAccess {
             clearAutoInsert()
             actionNotice = .status("Settings → General → Keyboard → Keyboards → VoiceType → Allow Full Access.")
-        } else if viewModel.isKeyboardRecording {
-            guard armAutoInsert() else { updateUI(); return }
-            setPendingAction(.stoppingClip)
-            updateUI(force: true)
-            // Re-arm here: the armed state is cleared whenever the keyboard
-            // disappears, so the transcript follows the field where the user
-            // actually finished the clip.
-            RecordingBridgeStore.requestStopClip()
-        } else if viewModel.isKeyboardReady, hasFullAccess {
-            guard armAutoInsert() else { updateUI(); return }
-            setPendingAction(.startingClip)
-            RecordingBridgeStore.requestStartClip()
+        } else if viewModel.isKeyboardRecording || localPhase == .starting || localPhase == .recording {
+            stopClip()
+        } else if viewModel.isKeyboardReady || dictatesLocally {
+            guard startClip() else { updateUI(); return }
         } else {
             setPendingAction(nil)
         }
@@ -1220,6 +1393,8 @@ private struct KeyboardUIState: Equatable {
     let hasDocumentContext: Bool
     let showsPaste: Bool
     let notice: String?
+    let localPhase: KeyboardLocalDictation.Phase
+    let dictatesLocally: Bool
 }
 
 /// A status notice explains the keyboard's state and clears when that state

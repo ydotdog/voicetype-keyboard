@@ -16,6 +16,21 @@ is active, so it must not claim identical idle-microphone behavior to Typeless.
 - Starting, stopping, transcribing, and repeating individual keyboard clips never reset the session start.
 - Every individual keyboard clip has a separate 10-minute limit. Build 21 removes the standalone in-app recording entry; the internal standard-capture path retained for lifecycle/recovery tests also has its separate 10-minute limit.
 
+## Recording inside the keyboard — iOS 26 and later
+
+When the app is not holding the microphone, the keyboard records a clip by
+itself and no session window is involved: nothing runs between clips, and the
+microphone is released as soon as a clip ends, the keyboard is dismissed, or the
+page that captures it stops hearing from the keyboard for 3.5 seconds. Each clip
+keeps the 10-minute limit. A clip under 0.3 seconds is dropped without being sent.
+A clip still recording when the keyboard is dismissed is finished and transcribed
+to History rather than typed. While the app's session is ready or recording, the
+keyboard uses that session exactly as described below.
+
+The Link into VoiceType is still shown when in-keyboard recording is not possible:
+before the microphone permission has been granted in the app, when signed out,
+without Full Access, on iOS 17–18, or after a capture failed to start.
+
 ## Opening the microphone from the keyboard — build 24
 
 When the microphone is off, its outlined icon is a native Link into VoiceType.

@@ -1071,6 +1071,9 @@ private final class FixtureKeyboardController: KeyboardViewController {
     override var textDocumentProxy: any UITextDocumentProxy { proxy }
     override var hasFullAccess: Bool { fullAccess }
     override var needsInputModeSwitchKey: Bool { showGlobe }
+    // These tests cover dictation through the app. Whether this simulator
+    // could record inside the keyboard must not change what they see.
+    override func makeLocalDictationEnvironment() -> KeyboardLocalDictation.Environment { .unavailable }
 }
 
 @MainActor

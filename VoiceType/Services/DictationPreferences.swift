@@ -689,11 +689,14 @@ enum DictationPreferencesStore {
     static func save(_ preferences: DictationPreferences, userID: String, defaults: UserDefaults = .standard) {
         guard !userID.isEmpty, let data = try? JSONEncoder().encode(preferences) else { return }
         defaults.set(data, forKey: key(userID))
+        KeyboardDictationMirror.copy(key(userID), from: defaults)
     }
     static func clear(userID: String, defaults: UserDefaults = .standard) {
         guard !userID.isEmpty else { return }
         defaults.removeObject(forKey: key(userID))
+        KeyboardDictationMirror.copy(key(userID), from: defaults)
     }
+    fileprivate static func mirroredKey(_ userID: String) -> String { key(userID) }
 
     /// Hints for a new recording. A model the service no longer lists falls
     /// back to the service default instead of failing the request.
@@ -739,7 +742,9 @@ enum TranscriptionModelCatalogStore {
     static func save(_ catalog: TranscriptionModelCatalog, defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(catalog) else { return }
         defaults.set(data, forKey: key)
+        KeyboardDictationMirror.copy(key, from: defaults)
     }
+    fileprivate static let mirroredKey = key
     /// Keeps the last catalog when the service can't be reached.
     @discardableResult
     static func refresh(defaults: UserDefaults = .standard) async -> TranscriptionModelCatalog? {
@@ -750,5 +755,30 @@ enum TranscriptionModelCatalogStore {
         } catch {
             return load(defaults: defaults)
         }
+    }
+}
+
+/// The keyboard transcribes by itself when the app isn't holding the
+/// microphone for it. It can't read the app's own defaults, so the app keeps a
+/// copy of the dictation settings and the model catalog in the shared
+/// container, under the same keys. The keyboard only reads them.
+@MainActor
+enum KeyboardDictationMirror {
+    static var defaults: UserDefaults? { UserDefaults(suiteName: AppConstants.appGroup) }
+
+    fileprivate static func copy(_ key: String, from source: UserDefaults) {
+        guard source === UserDefaults.standard, let defaults else { return }
+        if let data = source.data(forKey: key) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// Covers settings saved before the keyboard could transcribe by itself.
+    static func sync(userID: String) {
+        guard !userID.isEmpty else { return }
+        copy(DictationPreferencesStore.mirroredKey(userID), from: .standard)
+        copy(TranscriptionModelCatalogStore.mirroredKey, from: .standard)
     }
 }

@@ -68,6 +68,8 @@ struct DashboardView: View {
                     await handleKeyboardMicRequest()
                     await account.refresh()
                     await store.syncUnfinishedTransactions(account: account)
+                    // Picks up clips the keyboard recorded by itself and could not finish.
+                    recorder.reconcileFailedTranscription(account: account)
                     recorder.refreshLatest()
                     refreshHistory()
                 }

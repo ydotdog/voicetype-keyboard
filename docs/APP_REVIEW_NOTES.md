@@ -33,6 +33,20 @@ languages and vocabulary hints are sent through VoiceType's server to OpenAI.
 Full Access is needed for commands and transcript exchange through the shared
 container. Text typed in the host app is not uploaded by the keyboard.
 
+## In-keyboard recording — not yet in the submission text
+
+The working tree adds recording inside the keyboard on iOS 26+ (see
+[ARCHITECTURE.md](ARCHITECTURE.md), "Keyboard Constraints"). The submission text
+still says "The keyboard cannot access the microphone directly" and describes
+only the background-audio flow. Before submitting a build that contains this
+feature, the submission text must be rewritten to say that on iOS 26+ the
+keyboard records the clip itself after microphone permission has been granted
+in VoiceType, that the keyboard then sends the clip, selected languages and
+vocabulary hints to VoiceType's server, and that the background session remains
+for users who turn on keyboard mic. Two things are unverified: the capture has
+not run inside the extension on a physical iPhone, and App Review's position on
+a keyboard recording through a web view is unknown.
+
 ## Evidence and release checks — not reviewer-facing copy
 
 - [ ] Verify the exact build selected in App Store Connect, including its physical

@@ -68,6 +68,18 @@ final class AccountStore: ObservableObject {
         } else if !userID.isEmpty {
             restoreRetainedTranscripts(for: userID)
         }
+        shareSessionWithKeyboard()
+    }
+
+    /// The keyboard transcribes by itself when the app isn't holding the
+    /// microphone for it, so it needs the session and dictation settings.
+    private func shareSessionWithKeyboard() {
+        guard isSignedIn, !isPreviewMode, !userID.isEmpty else {
+            KeyboardCredentialStore.clear()
+            return
+        }
+        KeyboardCredentialStore.save(KeyboardCredential(token: token, userID: userID))
+        KeyboardDictationMirror.sync(userID: userID)
     }
 
     func matchesSession(_ id: UUID, token expectedToken: String) -> Bool {
@@ -180,6 +192,7 @@ final class AccountStore: ObservableObject {
         UserDefaults.standard.set(auth.user.id, forKey: userIDKey)
         UserDefaults.standard.set(email, forKey: emailKey)
         restoreRetainedTranscripts(for: auth.user.id)
+        shareSessionWithKeyboard()
         apply(balance: auth.balance)
     }
 
@@ -190,6 +203,7 @@ final class AccountStore: ObservableObject {
         if let userEmail = user.email {
             UserDefaults.standard.set(userEmail, forKey: emailKey)
         }
+        shareSessionWithKeyboard()
     }
 
     func apply(balance: BalancePayload) {
@@ -247,6 +261,7 @@ final class AccountStore: ObservableObject {
         KeychainStore.delete(service: keychainService, account: tokenAccount)
         UserDefaults.standard.removeObject(forKey: userIDKey)
         UserDefaults.standard.removeObject(forKey: emailKey)
+        shareSessionWithKeyboard()
     }
 
     // Keep expired-session history outside the shared keyboard container. It is
@@ -281,11 +296,6 @@ final class AccountStore: ObservableObject {
     private static func formatCredits(_ credits: Int) -> String {
         "\(credits.formatted()) credits"
     }
-}
-
-struct MeResponse: Decodable {
-    let user: UserProfile
-    let balance: BalancePayload
 }
 
 @MainActor

@@ -29,6 +29,7 @@ targets:
         type: file
         buildPhase: resources
       - path: Shared
+      - path: VoiceTypeKeyboardShared
       - path: VoiceTypeActivityShared
     dependencies:
       - target: VoiceTypeKeyboard
@@ -84,6 +85,12 @@ targets:
     sources:
       - path: VoiceTypeKeyboard
       - path: Shared
+      - path: VoiceTypeKeyboardShared
+      # The keyboard transcribes by itself when the app isn't holding the
+      # microphone for it, with the same client and settings as the app.
+      - path: VoiceType/Services/BackendClient.swift
+      - path: VoiceType/Services/DictationPreferences.swift
+      - path: VoiceType/Services/LiveTranscription.swift
     info:
       path: VoiceTypeKeyboard/Info.plist
       properties:
@@ -91,7 +98,9 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        NSMicrophoneUsageDescription: VoiceType Keyboard uses the microphone to turn your speech into text while you dictate.
         VoiceTypeAppGroup: $(VOICETYPE_APP_GROUP)
+        VoiceTypeBackendURL: $(VOICETYPE_BACKEND_URL)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -154,6 +163,12 @@ targets:
     sources:
       - path: VoiceTypeKeyboardTests
       - path: VoiceTypeKeyboard/KeyboardViewController.swift
+      - path: VoiceTypeKeyboard/KeyboardLocalDictation.swift
+      - path: VoiceTypeKeyboard/KeyboardVoiceCapture.swift
+      - path: VoiceTypeKeyboardShared
+      - path: VoiceType/Services/BackendClient.swift
+      - path: VoiceType/Services/DictationPreferences.swift
+      - path: VoiceType/Services/LiveTranscription.swift
       - path: VoiceTypeKeyboard/KeyboardDocumentContext.h
       - path: VoiceTypeKeyboard/KeyboardDocumentContext.m
       - path: Shared

@@ -167,3 +167,8 @@ struct ChargePayload: Codable {
         case pricingBasis = "pricing_basis"
     }
 }
+
+struct MeResponse: Decodable {
+    let user: UserProfile
+    let balance: BalancePayload
+}

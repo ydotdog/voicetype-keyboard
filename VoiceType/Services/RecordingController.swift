@@ -79,6 +79,8 @@ final class RecordingController: NSObject, ObservableObject, AVAudioRecorderDele
     private var activeTranscriptionAudio: RecoverableRecording?
     private var recoveryDirectoryOverride: URL?
     private lazy var recoveryQueue = RecordingRecoveryQueue(directory: failedRecordingDirectory)
+    /// Where the keyboard leaves clips it recorded by itself.
+    var keyboardClipInbox: KeyboardClipInbox? = .shared
     private weak var recoveryAccount: AccountStore?
     private var hiddenCheckpointIDs: Set<UUID> = []
     private var historyRetryTask: Task<Void, Never>?
@@ -225,13 +227,17 @@ final class RecordingController: NSObject, ObservableObject, AVAudioRecorderDele
             cancelHistoryRetry()
         }
         guard account.isSignedIn else {
-            if account.shouldDiscardPendingRecording { discardAllFailedTranscriptions() }
+            if account.shouldDiscardPendingRecording {
+                discardAllFailedTranscriptions()
+                keyboardClipInbox?.clips().forEach { keyboardClipInbox?.remove($0.requestID) }
+            }
             hiddenCheckpointIDs = []
             publishFailedTranscriptions()
             return
         }
         do { try recoveryQueue.removeOtherOwners(keeping: account.userID) }
         catch { retryErrorMessage = "A previous account's saved audio could not be removed. Try again after freeing storage." }
+        adoptKeyboardClips(userID: account.userID)
         if !isProcessing {
             hiddenCheckpointIDs = []
         }
@@ -731,6 +737,21 @@ final class RecordingController: NSObject, ObservableObject, AVAudioRecorderDele
     private var failedRecordingDirectory: URL {
         recoveryDirectoryOverride ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PendingTranscription", isDirectory: true)
+    }
+
+    /// Clips the keyboard recorded by itself and could not finish, because
+    /// the upload failed or iOS ended the keyboard first. They join the saved
+    /// recordings in History, where a retry reuses the clip's request ID.
+    private func adoptKeyboardClips(userID: String) {
+        guard let inbox = keyboardClipInbox else { return }
+        for clip in inbox.clips() where clip.userID != userID { inbox.remove(clip.requestID) }
+        for clip in inbox.abandoned() {
+            let recording = RecoverableRecording(
+                fileURL: inbox.audioURL(for: clip.requestID), duration: clip.duration, clipStartTime: nil,
+                requestID: clip.requestID, userID: clip.userID, createdAt: clip.createdAt, context: clip.context
+            )
+            if recoveryQueue.save(recording) { inbox.remove(clip.requestID) }
+        }
     }
 
     private func canStartRecording(account: AccountStore) -> Bool {

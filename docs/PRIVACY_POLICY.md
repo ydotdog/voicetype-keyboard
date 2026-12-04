@@ -44,6 +44,14 @@ periodically replaced and are not uploaded. The resulting transcript is stored i
 reuse it and is cached in a shared container on your device so the keyboard can
 insert it into the current text field.
 
+On iOS 26 and later, when keyboard mic is off, the VoiceType keyboard can record
+a clip itself after you have allowed the microphone in VoiceType. It records only
+between the moment you press its microphone and the moment the clip ends, and it
+sends that clip to our backend in the same way. To do this the app keeps a copy of
+your sign-in session in the device Keychain, shared only with the VoiceType
+keyboard, and removes it when you sign out. A clip that could not be transcribed
+stays on your device and appears in History for you to retry or delete.
+
 You choose how a clip becomes text in Settings → Transcription mode & model, and
 the keyboard follows the same choice. **After recording** and **Streaming** upload
 a clip after it finishes. **Live** sends the audio of a clip you start to our
@@ -105,8 +113,9 @@ We do not integrate advertising or analytics SDKs.
   microphone shutdown, or audio interruption can also finish and submit a clip.
   With Live, a clip's audio is streamed while the clip is in progress.
 - **Keyboard Full Access:** the VoiceType keyboard requests Full Access so it can
-  read the latest transcript from the app's shared container and insert it. The
-  keyboard itself does not transmit your keystrokes to us.
+  read the latest transcript from the app's shared container and insert it, and,
+  when it records a clip itself, send that clip for transcription. The keyboard
+  does not transmit your keystrokes to us.
 
 ## Data retention and deletion
 
