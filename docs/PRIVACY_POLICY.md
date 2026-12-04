@@ -1,6 +1,6 @@
 # VoiceType Privacy Policy
 
-_Last updated: 2026-10-24_
+_Last updated: 2026-12-04_
 
 VoiceType is provided by Apeonwheels Inc. ("we"). The app turns your speech into text. This policy explains what
 we collect, why, who processes it, and how you can delete it.
@@ -32,37 +32,32 @@ with Apple's private relay; we support that.
 
 ## How transcription works
 
-When you record, the app keeps an audio session active so the VoiceType keyboard
-can mark the speech to transcribe. Audio is sent over an encrypted connection to
-our backend, which forwards it to our speech-to-text provider, **OpenAI**, solely
-to generate the transcript. Our server processes audio transiently without retaining
-audio files. While keyboard mic is on, the app continuously records temporary
-audio on your device. Only clips you actively start are submitted for transcription.
-A clip can finish when you tap to finish, turn off the microphone, reach a clip
-or session time limit, or encounter an audio interruption. Idle audio files are
-periodically replaced and are not uploaded. The resulting transcript is stored in your account so you can
-reuse it and is cached in a shared container on your device so the keyboard can
-insert it into the current text field.
+The VoiceType keyboard records a clip itself after you have allowed the
+microphone in VoiceType. It records only between the moment you press its
+microphone and the moment the clip ends; nothing is recorded between clips, and
+the app does not keep the microphone open in the background. A clip can finish
+when you tap to finish, let go after holding, dismiss the keyboard, or reach the
+clip time limit. Audio is sent over an encrypted connection to our backend,
+which forwards it to our speech-to-text provider, **OpenAI**, solely to generate
+the transcript. Our server processes audio transiently without retaining audio
+files. The resulting transcript is stored in your account so you can reuse it and
+is cached in a shared container on your device for History. To record, the app
+keeps a copy of your sign-in session in the device Keychain, shared only with the
+VoiceType keyboard, and removes it when you sign out. A clip that could not be
+transcribed stays on your device and appears in History for you to retry or
+delete.
 
-On iOS 26 and later, when keyboard mic is off, the VoiceType keyboard can record
-a clip itself after you have allowed the microphone in VoiceType. It records only
-between the moment you press its microphone and the moment the clip ends, and it
-sends that clip to our backend in the same way. To do this the app keeps a copy of
-your sign-in session in the device Keychain, shared only with the VoiceType
-keyboard, and removes it when you sign out. A clip that could not be transcribed
-stays on your device and appears in History for you to retry or delete.
-
-You choose how a clip becomes text in Settings → Transcription mode & model, and
-the keyboard follows the same choice. **After recording** and **Streaming** upload
-a clip after it finishes. **Live** sends the audio of a clip you start to our
-backend while you speak, and our backend forwards it to OpenAI's Realtime API so
-text can appear before you finish. Live starts sending when you start a clip and
-stops when the clip finishes; idle audio is never sent. Audio Live has already
-sent is processed and charged even if you cancel the clip, but no transcript of a
-cancelled clip is kept. If Live can't finish a clip, for example because the
-connection drops, the recording saved on your device is uploaded instead, as with
-Streaming. Live uses about 3 MB of data per minute of speech and is not used in
-Low Data Mode.
+You choose how a clip becomes text in Settings → Transcription mode & model (or
+on Home), and the keyboard follows the same choice. **After recording** and
+**Streaming** upload a clip after it finishes. **Live** sends the audio of a
+clip you start from the keyboard to our backend while you speak, and our backend
+forwards it to OpenAI's Realtime API so text can appear before you finish. Live
+starts sending when you start a clip and stops when the clip finishes; nothing
+is recorded or sent between clips. Audio Live has already sent is processed and
+charged even if you cancel the clip, but no transcript of a cancelled clip is
+kept. If Live can't finish a clip, for example because the connection drops, the
+recording saved on your device is uploaded instead, as with Streaming. Live uses
+about 3 MB of data per minute of speech and is not used in Low Data Mode.
 
 Unfinished or failed recordings are saved separately in the app's private device
 storage so you can retry from History after a connection failure or app restart.
@@ -107,14 +102,13 @@ We do not integrate advertising or analytics SDKs.
 
 ## Microphone and Full Access
 
-- **Microphone:** after you turn on keyboard mic, recording continues while you
-  use other apps until you turn it off or the selected session duration ends.
-  Only clips you actively start are sent for transcription; a time limit,
-  microphone shutdown, or audio interruption can also finish and submit a clip.
-  With Live, a clip's audio is streamed while the clip is in progress.
+- **Microphone:** you allow the microphone once in VoiceType. The keyboard uses
+  it only while a clip you started is recording. Only those clips are sent for
+  transcription. With Live, a clip's audio is streamed while the clip is in
+  progress.
 - **Keyboard Full Access:** the VoiceType keyboard requests Full Access so it can
-  read the latest transcript from the app's shared container and insert it, and,
-  when it records a clip itself, send that clip for transcription. The keyboard
+  read your sign-in session and dictation settings from the app's shared
+  container and send the clip it records for transcription. The keyboard
   does not transmit your keystrokes to us.
 
 ## Data retention and deletion

@@ -1,6 +1,6 @@
 name: iOS tests
 
-# Builds the app, the keyboard extension and the Live Activity extension for an
+# Builds the app and the keyboard extension for an
 # iOS simulator and runs both test bundles. Every job uploads its logs, the
 # snapshot images the tests render and screenshots of the simulator's display.
 on:
@@ -13,10 +13,8 @@ on:
       - Shared/**
       - StoreKit/**
       - VoiceType/**
-      - VoiceTypeActivityShared/**
       - VoiceTypeKeyboard/**
       - VoiceTypeKeyboardTests/**
-      - VoiceTypeLiveActivity/**
       - VoiceTypeTests/**
   workflow_dispatch:
 

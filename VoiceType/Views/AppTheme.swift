@@ -18,7 +18,6 @@ enum AppTheme {
     static let accentTint = accent.opacity(0.16)
     static let coral = dynamicColor(light: UIColor(red: 0.812, green: 0.290, blue: 0.125, alpha: 1),
                                     dark: UIColor(red: 0.941, green: 0.380, blue: 0.184, alpha: 1))
-    static let liveTint = coral.opacity(0.12)
     static let mint = accentDeep
     static let border = ink.opacity(0.12)
     static let borderSoft = ink.opacity(0.07)
@@ -90,69 +89,6 @@ struct VoiceTypeMark: View {
     }
 }
 
-struct LiveWaveform: View {
-    let sessionID: String
-    var color = AppTheme.coral
-    var dense = false
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var levels = Array(repeating: 0.0, count: 18)
-    @State private var currentLevel = 0.0
-
-    private var samplingMode: Int {
-        scenePhase == .active ? (reduceMotion ? 1 : 2) : 0
-    }
-
-    var body: some View {
-        Group {
-            if reduceMotion {
-                ProgressView(value: currentLevel)
-                    .progressViewStyle(.linear)
-                    .tint(color)
-                    .frame(maxWidth: 180)
-            } else {
-                HStack(alignment: .center, spacing: dense ? 3 : 5) {
-                    ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
-                        Capsule(style: .continuous)
-                            .fill(color)
-                            .frame(width: dense ? 3 : 4, height: 3 + CGFloat(level) * (dense ? 29 : 69))
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Microphone input level")
-        .accessibilityValue("\(Int(currentLevel * 100)) percent")
-        .transaction { $0.animation = nil }
-        .task(id: "\(sessionID)-\(samplingMode)") {
-            levels = Array(repeating: 0, count: 18)
-            currentLevel = 0
-            guard samplingMode != 0, !sessionID.isEmpty else { return }
-            var lastSampleAt: TimeInterval?
-            while !Task.isCancelled {
-                if let sample = RecordingAudioLevelStore.latest(for: sessionID) {
-                    currentLevel = sample.level
-                    if sample.sampledAt != lastSampleAt {
-                        levels.removeFirst()
-                        levels.append(sample.level)
-                        lastSampleAt = sample.sampledAt
-                    }
-                } else {
-                    currentLevel = 0
-                    levels = Array(repeating: 0, count: 18)
-                    lastSampleAt = nil
-                }
-                do {
-                    try await Task.sleep(for: .milliseconds(reduceMotion ? 200 : 50))
-                } catch {
-                    return
-                }
-            }
-        }
-    }
-}
-
 struct KickerText: View {
     let text: String
     var color = AppTheme.secondary
@@ -194,29 +130,17 @@ private struct HapticPressModifier: ViewModifier {
     }
 }
 
-/// Use Apple's glass material for the primary control; older iOS retains a native button.
 struct PrimaryControlStyle: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .buttonStyle(.glassProminent)
-                .tint(AppTheme.primaryControl)
-                .controlSize(.large)
-        } else {
-            content
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.primaryControl)
-                .controlSize(.large)
-        }
+        content
+            .buttonStyle(.glassProminent)
+            .tint(AppTheme.primaryControl)
+            .controlSize(.large)
     }
 }
 
 struct SecondaryControlStyle: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.buttonStyle(.glass).controlSize(.regular)
-        } else {
-            content.buttonStyle(.bordered).controlSize(.regular)
-        }
+        content.buttonStyle(.glass).controlSize(.regular)
     }
 }

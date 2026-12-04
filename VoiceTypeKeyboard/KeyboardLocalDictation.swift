@@ -3,8 +3,7 @@ import UIKit
 
 /// Dictation the keyboard does by itself: it records, sends the clip for
 /// transcription and hands back the text, so the user never leaves the app
-/// they are typing in. Used when the app isn't already holding the microphone
-/// for the keyboard.
+/// they are typing in.
 @MainActor
 final class KeyboardLocalDictation {
     enum Phase: Equatable {
@@ -31,10 +30,12 @@ final class KeyboardLocalDictation {
         let requestID: UUID
         let credential: KeyboardCredential
         let context: DictationContext
+        /// How long to wait if the service is still finishing an earlier
+        /// attempt with the same `requestID` (such as a live session).
+        var patience: TimeInterval = 0
     }
 
     struct Environment {
-        var isSupported: @MainActor () -> Bool
         var microphoneGranted: @MainActor () -> Bool
         var credential: @MainActor () -> KeyboardCredential?
         var makeCapture: @MainActor (UIView) -> (any KeyboardVoiceCapturing)?
@@ -43,6 +44,15 @@ final class KeyboardLocalDictation {
         var corrected: @MainActor (_ text: String, _ userID: String) -> String
         var publish: @MainActor (TranscriptSnapshot, _ balance: String) -> Void
         var inbox: KeyboardClipInbox?
+        /// The live model for a new clip, or nil to upload once recording ends.
+        var liveModel: @MainActor (_ userID: String) -> String? = { _ in nil }
+        var makeLiveTransport: (@MainActor (_ token: String, _ requestID: UUID) throws -> any LiveTranscriptionTransport)? = nil
+        /// How long to wait for the live transcript after `commit` before
+        /// falling back to uploading the clip.
+        var liveResultTimeout: Duration = .seconds(15)
+        /// How long a fallback upload waits for a still-running live session
+        /// with the same `requestID`.
+        var fallbackPatience: TimeInterval = 40
         /// How long an answer about the session and permission is reused. The
         /// keyboard asks several times a second.
         var availabilityLifetime: TimeInterval = 2
@@ -51,10 +61,10 @@ final class KeyboardLocalDictation {
         var minimumDuration: TimeInterval = 0.3
         var maximumDuration: TimeInterval = RecordingSessionPolicy.maximumClipDuration
 
-        /// Never records. The keyboard then always dictates through the app.
+        /// Never records. The keyboard then only links to the app.
         static var unavailable: Environment {
             Environment(
-                isSupported: { false }, microphoneGranted: { false }, credential: { nil }, makeCapture: { _ in nil },
+                microphoneGranted: { false }, credential: { nil }, makeCapture: { _ in nil },
                 context: { _ in .empty }, transcribe: { _, _ in throw BackendClientError.invalidResponse },
                 corrected: { text, _ in text }, publish: { _, _ in }, inbox: nil
             )
@@ -65,14 +75,9 @@ final class KeyboardLocalDictation {
             // defaults are not visible from here.
             @MainActor func shared() -> UserDefaults { UserDefaults(suiteName: AppConstants.appGroup) ?? UserDefaults() }
             return Environment(
-                isSupported: {
-                    if #available(iOS 26.0, *) { true } else { false }
-                },
                 microphoneGranted: { AVAudioApplication.shared.recordPermission == .granted },
                 credential: { KeyboardCredentialStore.load() },
-                makeCapture: { host in
-                    if #available(iOS 26.0, *) { KeyboardWebVoiceCapture(host: host) } else { nil }
-                },
+                makeCapture: { KeyboardWebVoiceCapture(host: $0) },
                 context: { DictationPreferencesStore.context(userID: $0, defaults: shared()) },
                 transcribe: { upload, onPartial in
                     let defaults = shared()
@@ -81,13 +86,13 @@ final class KeyboardLocalDictation {
                     if preferences.mode == .afterRecording {
                         return try await BackendClient.transcribe(
                             fileURL: upload.fileURL, duration: upload.duration, token: upload.credential.token,
-                            requestID: upload.requestID, context: upload.context
+                            requestID: upload.requestID, context: upload.context, patience: upload.patience
                         )
                     }
                     return try await BackendClient.transcribeStreaming(
                         fileURL: upload.fileURL, duration: upload.duration, token: upload.credential.token,
                         requestID: upload.requestID, context: upload.context,
-                        catalog: catalog, onPartial: onPartial
+                        catalog: catalog, patience: upload.patience, onPartial: onPartial
                     )
                 },
                 corrected: { DictationPreferencesStore.applyingCorrections(to: $0, userID: $1, defaults: shared()) },
@@ -95,9 +100,20 @@ final class KeyboardLocalDictation {
                     SharedTranscriptStore.latest = snapshot
                     SharedAccountStore.balanceText = balance
                 },
-                inbox: .shared
+                inbox: .shared,
+                liveModel: { DictationPreferencesStore.liveModel(userID: $0, defaults: shared()) },
+                makeLiveTransport: { token, requestID in
+                    URLSessionLiveTranscriptionTransport(
+                        request: try BackendClient.liveTranscriptionRequest(token: token, requestID: requestID)
+                    )
+                }
             )
         }
+    }
+
+    private struct LiveStream {
+        let session: LiveTranscriptionSession
+        let converter: LivePCMConverter
     }
 
     private struct Clip {
@@ -120,12 +136,13 @@ final class KeyboardLocalDictation {
     private let environment: Environment
     private var capture: (any KeyboardVoiceCapturing)?
     private var writer: KeyboardClipWriter?
+    private var liveStream: LiveStream?
+    private var liveUnavailableUserID: String?
     private var clip: Clip?
     private var level: RecordingAudioLevelSample?
     private var levelUptime: TimeInterval = 0
     private var finishRequested = false
     private var isStopping = false
-    private var captureUnavailable = false
     private var availability: (value: Bool, uptime: TimeInterval)?
     private var stopTask: Task<Void, Never>?
 
@@ -133,15 +150,19 @@ final class KeyboardLocalDictation {
         self.environment = environment
     }
 
-    /// Whether a tap can start a recording here. False sends the user through
-    /// the app instead, exactly as before this existed.
+    isolated deinit {
+        stopTask?.cancel()
+        liveStream?.session.end()
+    }
+
+    /// Whether a tap can start a recording here. False links to the app,
+    /// where the user signs in and allows the microphone.
     var isAvailable: Bool {
-        guard !captureUnavailable else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         if let availability, now >= availability.uptime, now - availability.uptime < environment.availabilityLifetime {
             return availability.value
         }
-        let value = environment.isSupported() && environment.microphoneGranted() && environment.credential() != nil
+        let value = environment.microphoneGranted() && environment.credential() != nil
         availability = (value, now)
         return value
     }
@@ -196,6 +217,8 @@ final class KeyboardLocalDictation {
         guard phase == .starting || phase == .recording || isStopping else { return }
         stopTask?.cancel()
         capture?.cancel()
+        liveStream?.session.cancel()
+        liveStream = nil
         discardRecording()
         reset()
     }
@@ -204,6 +227,12 @@ final class KeyboardLocalDictation {
     /// transcribed and kept in History; a microphone that was only opening is
     /// closed again.
     func keyboardWillDisappear() {
+        if let stopTask {
+            stopTask.cancel()
+            self.stopTask = nil
+            capture?.stop()
+            return
+        }
         switch phase {
         case .starting: cancel()
         case .recording: beginStopping(tail: 0)
@@ -221,6 +250,7 @@ final class KeyboardLocalDictation {
         stopTask = nil
         clip = nil
         writer = nil
+        liveStream = nil
         level = nil
         partialText = ""
         finishRequested = false
@@ -251,11 +281,17 @@ final class KeyboardLocalDictation {
                 conclude(.failed("Couldn't start recording — try again"))
                 return
             }
+            if !finishRequested {
+                startLiveStream(for: clip, sampleRate: sampleRate)
+            }
             setPhase(.recording)
             if finishRequested { beginStopping() }
         case let .samples(data):
             guard phase == .recording || isStopping, let writer, let clip else { return }
             guard let reading = try? writer.append(data) else { return }
+            if let liveStream, liveStream.session.outcome == nil {
+                liveStream.converter.push(pcm16Mono: data)
+            }
             levelUptime = ProcessInfo.processInfo.systemUptime
             level = RecordingAudioLevelSample(
                 sessionID: clip.sessionID, level: reading.level, peak: reading.peak, sampledAt: levelUptime
@@ -264,9 +300,8 @@ final class KeyboardLocalDictation {
         case .stopped:
             guard isStopping else { return }
             transcribeRecording()
-        case let .failed(unavailable, _):
+        case .failed:
             if phase == .starting {
-                if unavailable { captureUnavailable = true }
                 discardRecording()
                 conclude(.captureUnavailable)
             } else if phase == .recording || isStopping {
@@ -296,10 +331,45 @@ final class KeyboardLocalDictation {
         }
     }
 
+    /// Opens a live WebSocket session alongside the local clip writer when the
+    /// user chose Live mode. Failure to start leaves the clip to upload on stop.
+    private func startLiveStream(for clip: Clip, sampleRate: Double) {
+        guard let makeLiveTransport = environment.makeLiveTransport,
+              liveUnavailableUserID != clip.credential.userID,
+              let model = environment.liveModel(clip.credential.userID) else { return }
+        let transport: any LiveTranscriptionTransport
+        do {
+            transport = try makeLiveTransport(clip.credential.token, clip.requestID)
+        } catch {
+            return
+        }
+        let requestID = clip.requestID
+        let session = LiveTranscriptionSession(
+            requestID: requestID,
+            model: model,
+            context: clip.context,
+            transport: transport,
+            resultTimeout: environment.liveResultTimeout
+        ) { [weak self] text in
+            guard let self, self.clip?.requestID == requestID else { return }
+            self.partialText = text
+            self.onChange?()
+        }
+        let input = session.audio
+        guard let converter = LivePCMConverter(pcm16MonoSampleRate: sampleRate, onFrame: { input.append($0) }) else {
+            session.cancel()
+            return
+        }
+        liveStream = LiveStream(session: session, converter: converter)
+    }
+
     private func transcribeRecording() {
         isStopping = false
         stopTask = nil
+        let live = liveStream
+        liveStream = nil
         guard let clip, let writer else {
+            live?.session.cancel()
             discardRecording()
             conclude(.discarded)
             return
@@ -308,6 +378,7 @@ final class KeyboardLocalDictation {
         writer.close()
         self.writer = nil
         guard duration >= environment.minimumDuration else {
+            live?.session.cancel()
             discardRecording()
             conclude(.discarded)
             return
@@ -315,7 +386,9 @@ final class KeyboardLocalDictation {
         setPhase(.transcribing)
 
         // From here the audio must survive this keyboard: iOS can end it
-        // while the request is in flight.
+        // while the request is in flight. Store it before committing the live
+        // session so the app can adopt and retry with the same request ID even
+        // if iOS stops the keyboard before the commit finishes.
         var fileURL = clip.recordingURL
         var isSaved = false
         if let inbox = environment.inbox,
@@ -326,9 +399,17 @@ final class KeyboardLocalDictation {
             fileURL = stored
             isSaved = true
         }
+        if let live, live.session.outcome == nil {
+            live.converter.finish()
+            live.session.commit(audioSeconds: duration)
+        }
+        // Drop the PCM converter now so only the session stays alive while
+        // waiting for the result or falling back to upload.
+        let liveSession = live?.session
         let upload = Upload(
             fileURL: fileURL, duration: duration, requestID: clip.requestID,
-            credential: clip.credential, context: clip.context
+            credential: clip.credential, context: clip.context,
+            patience: liveSession != nil ? environment.fallbackPatience : 0
         )
         Task { [weak self, environment] in
             let inbox = isSaved ? environment.inbox : nil
@@ -342,10 +423,18 @@ final class KeyboardLocalDictation {
             defer { heartbeat.cancel() }
             let outcome: Outcome
             do {
-                let response = try await environment.transcribe(upload) { [weak self] text in
-                    guard let self, self.clip?.requestID == upload.requestID else { return }
-                    self.partialText = text
-                    self.onChange?()
+                let response: TranscriptionResponse
+                if let liveSession, let liveResponse = try await Self.liveTranscript(
+                    from: liveSession,
+                    onUnavailable: { [weak self] in self?.liveUnavailableUserID = upload.credential.userID }
+                ) {
+                    response = liveResponse
+                } else {
+                    response = try await environment.transcribe(upload) { [weak self] text in
+                        guard let self, self.clip?.requestID == upload.requestID else { return }
+                        self.partialText = text
+                        self.onChange?()
+                    }
                 }
                 let text = environment.corrected(response.transcript, upload.credential.userID)
                 environment.publish(
@@ -369,6 +458,26 @@ final class KeyboardLocalDictation {
             }
             guard let self, self.clip?.requestID == upload.requestID else { return }
             self.conclude(outcome)
+        }
+    }
+
+    /// The live transcript of a clip, or nil to upload the saved recording instead.
+    private static func liveTranscript(
+        from session: LiveTranscriptionSession,
+        onUnavailable: @MainActor () -> Void
+    ) async throws -> TranscriptionResponse? {
+        switch await session.result() {
+        case let .transcribed(response):
+            return response
+        case let .rejected(error):
+            throw error
+        case .cancelled:
+            return nil
+        case let .upload(code):
+            if code == "realtime_unavailable" || code == "unsupported_model" {
+                onUnavailable()
+            }
+            return nil
         }
     }
 

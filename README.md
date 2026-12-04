@@ -1,6 +1,6 @@
 # VoiceType Keyboard
 
-VoiceType is a pay-as-you-go iOS speech-to-text keyboard. The containing app owns recording, Sign in with Apple, StoreKit credit packs, and secure backend calls. The user turns on the keyboard mic in the containing app, then taps the keyboard in any text field to mark the clip to transcribe and insert. The keyboard extension coordinates with the app through the shared App Group.
+VoiceType is a pay-as-you-go iOS speech-to-text keyboard for iOS 26 and later. The keyboard records each clip itself, so dictating never switches apps: press the keyboard's microphone in any text field, speak, and the transcript is inserted. The containing app owns Sign in with Apple, the microphone permission, StoreKit credit packs, History and settings. Nothing records between clips, and the app keeps no microphone open in the background.
 
 ## Product Model
 
@@ -79,7 +79,7 @@ Build settings:
 - App Group: `group.com.kyleqi.voicetype`.
 - Bundle IDs: `com.kyleqi.voicetype` and `com.kyleqi.voicetype.keyboard`.
 
-The keyboard extension requests Full Access because it needs to read the latest transcript, account balance, and recording bridge state from the shared App Group container. iOS custom keyboard extensions cannot access the microphone directly, so the containing app owns the audio session. Users turn on the keyboard mic in VoiceType first; while the app keeps the audio session alive under the audio background mode, the keyboard sends start/stop clip commands through the shared bridge. Users can choose a recording session length of 5 minutes, 12 hours, or Forever.
+The keyboard extension requests Full Access because it reads the account balance, the sign-in session and the dictation settings from the shared App Group container and Keychain, and sends each recorded clip to the backend. The microphone permission is granted once in the VoiceType app; the keyboard records under it (see [ARCHITECTURE.md](docs/ARCHITECTURE.md), "Keyboard Constraints"). There is no background audio mode, no Live Activity and no session length: the microphone is open only between the start and the end of a clip, and each clip is limited to 10 minutes.
 
 ## Personalized Dictation
 
@@ -102,12 +102,6 @@ cannot guarantee every homophone or rare name.
 **Settings → Transcription model** lists the models the service offers, with an
 estimated price per minute. **Automatic** follows the service default; a model
 the service retires falls back to it.
-
-Removing the Live Activity stops the keyboard microphone. The Lock Screen and
-expanded Dynamic Island also provide **Turn off mic**. iOS can collapse Dynamic
-Island without dismissing an activity; that gesture does not emit a dismissal
-callback. See [build 25 notes](docs/DICTATION_25.zh-CN.md) for validation and device
-checks.
 
 ## Streaming Transcription
 
@@ -144,23 +138,30 @@ stream. Deploy the service first so the preview works from the app's release.
 
 ## Live Transcription
 
-Settings → Transcription mode & model offers **After recording**, **Streaming**
-(the default) and **Live**; the keyboard and Home recording follow the choice.
-Live sends a clip's audio while the user speaks, so text appears before they
-finish. Its models are `gpt-live-transcribe` (text while speaking) and
-`gpt-transcribe` (text after each pause). Audio sent is charged at the live
+Settings → Transcription mode & model (and Home) offers **After recording**,
+**Streaming** (the default), and **Live**; the keyboard follows the choice.
+Live sends a clip's audio from the keyboard while the user speaks, so text
+appears directly in the text field as they talk and is replaced by the final
+transcript when they finish (or removed if the clip fails, has no speech, or is
+discarded). Its models are `gpt-live-transcribe` (text while speaking, default)
+and `gpt-transcribe` (text after each pause). Audio sent is charged at the live
 price per minute, including audio of a clip that is cancelled or doesn't finish.
 
-The app opens a WebSocket to `/v1/realtime/transcriptions` with the
-`voicetype.realtime.v1` subprotocol, the sign-in token and the clip's
-`Idempotency-Key`, and sends 24 kHz 16-bit mono PCM. It receives `ready`,
-`partial`, then `done` (the same JSON as an upload) or `error`. The backend
-relays the audio to OpenAI's Realtime API with its own key. Without a `done`,
-the app uploads the recording saved on the device with the same key; if the live
-session has already finished, the service returns its result without charging
-again. In Low Data Mode, or when the service is older or has Live turned off,
-the app uploads instead. See `docs/OPERATIONS.zh-CN.md` for configuration and
-operations, and `docs/REALTIME_TRANSCRIPTION.zh-CN.md` for the design.
+When a clip starts in Live mode, the keyboard opens a WebSocket to
+`/v1/realtime/transcriptions` with the `voicetype.realtime.v1` subprotocol, the
+shared sign-in token and the clip's `Idempotency-Key`, resamples captured audio
+to 24 kHz 16-bit mono PCM (100 ms / 4,800-byte frames), and writes the local
+`.m4a` recording in parallel as a safety net. It receives `ready`, `partial`,
+then `done` (the same JSON as an upload) or `error`. The backend relays the
+audio to OpenAI's Realtime API with its own key. If Live cannot start, errors,
+or times out, the keyboard uploads the local `.m4a` with the Upload model and
+the same `Idempotency-Key` (waiting up to 40 seconds for an in-flight live
+session so the user is not charged twice). If the keyboard is dismissed before
+the clip finishes, the app adopts the saved clip from `KeyboardClipInbox` into
+History to retry with the same key. In Low Data Mode, or when the service is
+older or has Live turned off, the keyboard uploads instead. See
+`docs/OPERATIONS.zh-CN.md` for configuration and operations, and
+`docs/REALTIME_TRANSCRIPTION.zh-CN.md` for the design.
 
 ## App Store Products
 

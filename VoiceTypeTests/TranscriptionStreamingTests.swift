@@ -219,34 +219,6 @@ struct TranscriptionStreamingTests {
         #expect(StubTransport.shared.requests(for: stub.requestID).count == 1)
     }
 
-    // MARK: Keyboard preview store
-
-    @Test func heardTextIsReadOnlyByItsKeyboardSession() throws {
-        PartialTranscriptStore.clear()
-        defer { PartialTranscriptStore.clear() }
-        #expect(PartialTranscriptStore.latest(for: "session-a") == nil)
-        PartialTranscriptStore.publish("Hello wor", sessionID: "session-a")
-        #expect(PartialTranscriptStore.latest(for: "session-a") == PartialTranscript(sessionID: "session-a", text: "Hello wor"))
-        #expect(PartialTranscriptStore.latest(for: "session-b") == nil)
-        #expect(PartialTranscriptStore.latest(for: "") == nil)
-        PartialTranscriptStore.publish("Ignored", sessionID: "")
-        #expect(PartialTranscriptStore.latest(for: "session-a")?.text == "Hello wor")
-        PartialTranscriptStore.publish("Hello world", sessionID: "session-a")
-        #expect(PartialTranscriptStore.latest(for: "session-a")?.text == "Hello world")
-        PartialTranscriptStore.publish(" \n", sessionID: "session-a")
-        #expect(PartialTranscriptStore.latest(for: "session-a") == nil)
-        PartialTranscriptStore.publish("Hello again", sessionID: "session-a")
-        PartialTranscriptStore.clear()
-        #expect(PartialTranscriptStore.latest(for: "session-a") == nil)
-
-        // iOS may purge Caches while a clip is transcribing.
-        let directory = try #require(FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroup))
-            .appendingPathComponent("Library/Caches/PartialTranscript", isDirectory: true)
-        try FileManager.default.removeItem(at: directory)
-        PartialTranscriptStore.publish("After a purge", sessionID: "session-a")
-        #expect(PartialTranscriptStore.latest(for: "session-a")?.text == "After a purge")
-    }
-
     // MARK: Helpers
 
     private func event(_ name: String, _ json: String) -> Data {

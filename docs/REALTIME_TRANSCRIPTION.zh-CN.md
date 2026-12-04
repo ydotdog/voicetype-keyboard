@@ -2,6 +2,8 @@
 
 状态：已实现，尚未部署（2026-10-24）。后端、App、键盘和设置页都已写完，测试全部用 mock（后端 318 个、iOS 203 个，全部通过），没有调用 OpenAI 或生产后端。第 0–12 节是 2026-10-23 的设计稿，只在第 8、10、12 节补了注，并在写着“不扣费”而实现改为收费的地方加了〔实现已改〕的指向；实现和设计不一样的地方见第 13 节，运维以 `docs/OPERATIONS.zh-CN.md` 的 Live 一节为准。
 
+> 2026-12-04 更新：App 后台录音整条路径已删除（后台麦克风会话、会话时长、Live Activity、App 与键盘之间的录音桥、`EngineLiveAudioSource`、`PartialTranscriptStore`），最低系统为 iOS 26，只由键盘自己在单次 clip 期间录音。Live 模式现已直接在键盘扩展内运行：`KeyboardLocalDictation` 在 `KeyboardWebVoiceCapture` 报告 `.started` 时打开 `LiveTranscriptionSession`，把采集到的单声道 16 位 PCM 同时写入本地 `.m4a`（`KeyboardClipWriter`）并经 `LivePCMConverter` 重采样为 24 kHz / 4,800 字节帧推往 `/v1/realtime/transcriptions`；实时预览直接经 `updatePartialPreview → typeLive` 写入输入框，结束时由 `typeFinal` 替换（失败、无语音或丢弃时撤回草稿）；Live 无法启动、出错或超时时以同一 `Idempotency-Key` 和 40 秒 `patience` 走 Upload model 上传本地 `.m4a`。下文第 0–12 节为早期主 App 后台录音时期的设计稿，键盘内实现见第 13 节与 `docs/OPERATIONS.zh-CN.md`。
+
 目标：用户说话时，键盘里就出现文字。现有的“停止后整段上传、边转写边返回”（`docs/OPERATIONS.zh-CN.md` 的流式转写一节）保持不变，作为实时失败时的兜底。本文建立在当前分支未提交的流式转写改动之上（`PartialTranscriptStore`、SSE 路径、同 key 重试）。
 
 ## 0. 结论
@@ -482,6 +484,16 @@ App 不用等 `ready` 才推音频：连接建立前 App 自己缓存，`start` 
 
 本节记录 2026-10-24 写完的代码和上面的设计不一样的地方，没列出的部分按设计实现。功能在 App 里叫 **Live**，不叫 “Live preview”。
 
+### 13.0 预览直接写进输入框与键盘内 Live（2026-12-04）
+
+设计里“预览从不插入”和“主 App 后台录音推流”已作废。用户反馈：别的语音键盘都是边说边出现在输入框里，且不保持后台麦克风常开。现在：
+
+- 录音与 Live 推流完全在 `VoiceTypeKeyboard` 扩展内按单次 clip 执行，主 App 不录音。`KeyboardLocalDictation` 在 `.started(sampleRate)` 时打开 `LiveTranscriptionSession`，每块 `.samples` 同时送入 `KeyboardClipWriter`（保留 `.m4a` 安全网）和 `LivePCMConverter`（重采样为 24 kHz mono s16le 的 100 ms / 4,800 字节帧）。
+- `updatePartialPreview()` 在输入框还是开始说话时那一个、且有 Full Access 时调 `typeLive`，只删改变化的尾部；最终文字经 `typeFinal` 替换。片段以失败、无语音或被丢弃结束时，对所有模式都会把本次写入的草稿从输入框删除（除非用户已改动过输入框）。光标前的文字不再以已写入的预览结尾（用户自己动过）时停止改写，最终文字只进 History 并提示。按键上方的那一行只在输入框接不了字时使用。
+- 停止时先保留约 0.15 秒尾音，把尾段音频写入本地 `.m4a` 并存入 `KeyboardClipInbox`，再 `LivePCMConverter.finish()` 与 `session.commit(audioSeconds:)`；取消或短于最小时长（0.3 秒）时发 `cancel`。Live 无法启动、出错或超时时，用同一 `requestID`、Upload model 和 40 秒 `patience` 自动回退上传 `.m4a`。
+
+键盘自己录音时的波形量程改成自适应（`RecordingAudioLevelAutoRange`）：网页麦克风给的是没有增益的原始音量，固定量程下正常说话只有很矮的波形。
+
 ### 13.1 用户可选的模式和模型
 
 用户要求模型和交互方式都能自己选，所以设计里的“实时预览开关”变成了三种模式。设置 → Transcription mode & model：
@@ -492,7 +504,7 @@ App 不用等 `ready` 才推音频：连接建立前 App 自己缓存，`start` 
 | Streaming（默认） | 停止后上传，边转写边出字（现有 SSE 路径） |
 | Live | 说话时就发送音频，边说边出字，更贵 |
 
-- 键盘和首页录音都跟随这个选择（第 2b 阶段也做了）。
+- 键盘跟随这个选择；主 App 首页和设置页都可以切换，主 App 本身不录音。
 - 选 Live 后多一个 “Live model” 分组：Automatic（默认，用服务端默认模型）、gpt-live-transcribe（说话时出字）、gpt-transcribe（停顿后一句一句出）。
 - 原来的模型分组在 Live 下改名为 “Upload model”，只在 Live 用不了、要整段上传时使用。
 - 选了 Live 但用不了（模型目录还没加载，或服务端说不可用）时，模式分组下方说明原因，录音改为停止后上传并边转写边出字。
@@ -555,17 +567,16 @@ App 不用等 `ready` 才推音频：连接建立前 App 自己缓存，`start` 
 | 同 key 整段上传返回保存的 Live 结果，时长最多相差 | 1.5 秒 | max(2 秒, 10%) |
 | App 等 409 + Retry-After 最多 | 35 秒 | 40 秒（后端在提交后 35 秒内回 409） |
 
-### 13.5 App 和键盘
+### 13.5 键盘与 App
 
 - 停止后等 Live 结果 15 秒。设计是 10–20 秒，按片段长短。
 - 发送积压上限是 100 帧，即 10 秒。设计是 5 秒。
-- 收到 `realtime_unavailable` 或 `unsupported_model` 后，这个用户在 App 重启前不再尝试 Live，直接上传。
-- `no_speech`：设计是一律再整段上传确认。实现里，只要采到过非零的声音，就相信它，按无语音处理；一点声音都没采到（可能是采集出了问题）时，才整段上传确认。
+- 收到 `realtime_unavailable` 或 `unsupported_model` 后，这个用户在当前键盘实例内不再尝试 Live，直接上传。
+- `no_speech`：键盘只有单一采集源（同一份 PCM 同时送给 `KeyboardClipWriter` 和 `LivePCMConverter`），收到 `no_speech` 直接删除本地录音、撤回已写入的草稿并提示无语音，不再上传确认。
 - 只遵守低数据模式（`allowsConstrainedNetworkAccess = false`）。没有做低电量模式下关闭 Live，也没有“仅 Wi-Fi”选项。
-- 预览只在发布最终文字前清掉（先清预览、后发布，和设计相同）。设计是放弃实时时就清掉预览；实现里 Live 中途失败时，预览停在最后收到的文字；停止后改为上传时，支持流式的上传模型会用自己的文字替换它，whisper-1 则一直显示到结果出来。
-- 路由变化：和现在一样，只有设备断开（`oldDeviceUnavailable`）或没有可用路由时结束录音；其他路由变化没有为 Live 特别处理。引擎如果因此停下，后端发现音频不够或 15 秒没有消息，就结束会话（收费），App 改为上传。没有真机验证。
-- 引擎用 S1：片段开始时启动，结束时停止。
-- 停止时先把录音段存成恢复记录，再等 Live 结果；m4a 只在要整段上传时才导出。设计是停止时总是导出。
+- 预览在说话和转写期间直接写入输入框，最终文字到达时通过 `typeFinal` 替换；如果片段失败、无语音或被丢弃，通过 `removeLiveText` 从输入框删掉草稿（用户已编辑过的除外）。Live 中途失败回退上传时，原有草稿保留直到流式上传更新或最终文字替换，上传失败则一并撤回。
+- 停止时总是先关闭本地 `.m4a` 并存入 `KeyboardClipInbox`（保留同一 `requestID`），再 `commit` 等待 Live 结果。即使键盘在 `commit` 发出前或等待结果期间被系统收起/结束，主 App 的 `adoptKeyboardClips` 也会用同一个 `requestID` 和 40 秒 `patience` 在 History 中重试，不会重复扣费。
+- 真机待验证：键盘扩展进程内同时跑 `WKWebView` 麦克风采集、`AVAudioFile`、`LivePCMConverter` 与 `URLSessionWebSocketTask` 的内存余量和音频路由切换行为。
 
 ### 13.6 服务器和部署
 

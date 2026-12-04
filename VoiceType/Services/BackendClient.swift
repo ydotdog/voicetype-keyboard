@@ -144,8 +144,8 @@ enum BackendClient {
     #endif
 
     /// `patience` is how long to keep asking while the service finishes an
-    /// earlier attempt with the same `requestID`, such as a live session the
-    /// app stopped waiting for. It then returns that attempt's transcript.
+    /// earlier attempt with the same `requestID`, such as the keyboard's own
+    /// upload of the recording. It then returns that attempt's transcript.
     static func transcribe(
         fileURL: URL, duration: TimeInterval, token: String, requestID: UUID = UUID(),
         context: DictationContext = .empty, patience: TimeInterval = 0, session: URLSession = .shared

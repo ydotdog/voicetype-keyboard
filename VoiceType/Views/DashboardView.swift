@@ -38,10 +38,9 @@ struct DashboardView: View {
             .task {
                 await initialLoad()
             }
-            .onChange(of: appState.keyboardMicRequestID, initial: true) { _, requestID in
+            .onChange(of: appState.homeRequestID, initial: true) { _, requestID in
                 guard requestID != nil else { return }
-                // A repeated URL must not cancel an in-flight permission prompt.
-                Task { await handleKeyboardMicRequest(navigateToHome: true) }
+                showHome()
             }
             .task(id: appState.keyboardSetupRequestID) {
                 handleKeyboardSetupRequest()
@@ -51,24 +50,20 @@ struct DashboardView: View {
                 recorder.cancel(discardFailed: account.shouldDiscardPendingRecording)
                 recorder.reconcileFailedTranscription(account: account)
                 recorder.refreshLatest()
-                KeyboardAutoInsertStore.clear()
                 transcriptHistory = []
                 selectedTab = .home
                 isKeyboardSetupPresented = false
                 if account.isSignedIn {
-                    Task {
-                        await handleKeyboardMicRequest()
-                        await signedInLoad()
-                    }
+                    Task { await signedInLoad() }
                 }
             }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
+                recorder.refreshMicrophoneAccess()
                 Task {
-                    await handleKeyboardMicRequest()
                     await account.refresh()
                     await store.syncUnfinishedTransactions(account: account)
-                    // Picks up clips the keyboard recorded by itself and could not finish.
+                    // Picks up clips the keyboard recorded and could not finish.
                     recorder.reconcileFailedTranscription(account: account)
                     recorder.refreshLatest()
                     refreshHistory()
@@ -96,7 +91,9 @@ struct DashboardView: View {
                 switch tab {
                 case .home:
                     TabPage(maxWidth: PageWidth.wide) {
-                        HomeScreen(account: account, recorder: recorder)
+                        HomeScreen(account: account, recorder: recorder) {
+                            isKeyboardSetupPresented = true
+                        }
                     }
                 case .history:
                     TabPage {
@@ -161,31 +158,11 @@ struct DashboardView: View {
         showToast("Copied")
     }
 
-    private func handleKeyboardMicRequest(navigateToHome: Bool = false) async {
-        if navigateToHome {
-            account.errorMessage = nil
-            withAnimation(.snappy) {
-                selectedTab = .home
-                isKeyboardSetupPresented = false
-            }
-        }
-        let outcome = await KeyboardMicActivation.continuePendingRequest(
-            appState: appState, account: account, recorder: recorder,
-            isAppActive: scenePhase == .active
-        )
-        switch outcome {
-        case .none, .failed:
-            break // RecordingController exposes any actionable error on Home.
-        case .needsSignIn:
-            showToast("Sign in to turn on keyboard mic")
-        case .ready:
-            showToast("Microphone is on. Return to your app.")
-        case .recording:
-            showToast("VoiceType is recording from the keyboard.")
-        case .transcribing:
-            showToast("VoiceType is finishing your clip.")
-        case .busy:
-            showToast("Finish the current recording first")
+    private func showHome() {
+        account.errorMessage = nil
+        withAnimation(.snappy) {
+            selectedTab = .home
+            isKeyboardSetupPresented = false
         }
     }
 
@@ -502,136 +479,106 @@ private struct AppleSignInControl: UIViewRepresentable {
 struct HomeScreen: View {
     @ObservedObject var account: AccountStore
     @ObservedObject var recorder: RecordingController
+    let openSetup: () -> Void
 
     var body: some View {
         HomeContent(
-            micState: recorder.isStarting ? .starting : recorder.isKeyboardRecording ? .recording
-                : recorder.isKeyboardTranscribing ? .transcribing : recorder.isKeyboardSessionActive ? .ready : .off,
-            elapsedSeconds: recorder.elapsedSeconds,
-            durationLimit: $recorder.durationLimit,
-            isBusy: recorder.isStarting || recorder.isProcessing || recorder.isRecording,
+            microphone: recorder.microphoneAccess,
             hasNegativeBalance: account.balanceUSDMicros < 0,
-            errorMessage: recorder.errorMessage ?? account.errorMessage,
-            partialTranscript: recorder.partialTranscript,
-            transcriptionUserID: account.userID
-        ) {
-            Task {
-                if recorder.isKeyboardSessionActive {
-                    await recorder.finishKeyboardSession()
-                } else {
-                    await recorder.startKeyboardReady(account: account)
-                }
-            }
-        }
+            errorMessage: account.errorMessage,
+            transcriptionUserID: account.userID,
+            allowMicrophone: {
+                Task { await recorder.requestMicrophoneAccess() }
+            },
+            openSetup: openSetup
+        )
+        .onAppear { recorder.refreshMicrophoneAccess() }
     }
 }
 
-enum HomeMicState: CaseIterable {
-    case off, starting, ready, recording, transcribing
-
-    var isOn: Bool { self == .ready || self == .recording || self == .transcribing }
+extension MicrophoneAccess {
     var title: String {
         switch self {
-        case .off: "Microphone off"
-        case .starting: "Turning on microphone…"
-        case .ready: "Ready for the keyboard"
-        case .recording: "Recording clip"
-        case .transcribing: "Transcribing clip"
+        case .undetermined: "Allow the microphone"
+        case .denied: "Microphone is off"
+        case .granted: "Ready to dictate"
         }
     }
     var detail: String {
         switch self {
-        case .off: "Turn on the mic, then return to the app where you want to type."
-        case .starting: "Allow microphone access if asked. Keep VoiceType open while it starts."
-        case .ready: "In another app, select VoiceType with the globe key. Tap the keyboard mic to start a clip."
-        case .recording: "Tap the keyboard waveform to finish. Turning off the mic here also finishes and transcribes this clip."
-        case .transcribing: "Your clip is being transcribed. Turning off the mic still lets this clip finish."
+        case .undetermined: "The VoiceType keyboard records only while you dictate. Allow the microphone here once so it can."
+        case .denied: "Turn on Microphone for VoiceType in Settings so the keyboard can record."
+        case .granted: "In another app, select VoiceType with the globe key. Tap the mic to start and the waveform to finish, or hold the mic while you talk."
+        }
+    }
+    var actionTitle: String {
+        switch self {
+        case .undetermined: "Allow microphone"
+        case .denied: "Open Settings"
+        case .granted: "Keyboard setup guide"
+        }
+    }
+    var actionIcon: String {
+        switch self {
+        case .undetermined: "mic.fill"
+        case .denied: "gearshape"
+        case .granted: "keyboard"
         }
     }
 }
 
-/// The primary control precedes every changing status/error view. Its label
-/// reserves both titles so switching on/off cannot change its frame, even at AX sizes.
+/// The primary control precedes every changing status/error view.
 struct HomeContent: View {
-    let micState: HomeMicState
-    let elapsedSeconds: TimeInterval
-    @Binding var durationLimit: RecordingDurationLimit
-    let isBusy: Bool
+    let microphone: MicrophoneAccess
     let hasNegativeBalance: Bool
     let errorMessage: String?
-    /// Text heard so far in the clip being recorded live or transcribed.
-    var partialTranscript = ""
     /// The account whose transcription mode and model Home shows and changes.
     var transcriptionUserID: String?
-    let toggleMic: () -> Void
+    let allowMicrophone: () -> Void
+    let openSetup: () -> Void
+
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             VoiceTypeLogo()
                 .frame(height: 44, alignment: .leading)
 
-            // The mic control and its status lead; the settings and notes follow
-            // below them, or beside them once the window is wide enough.
+            // What the keyboard needs leads; the settings and notes follow
+            // below it, or beside it once the window is wide enough.
             PageColumns {
-                Button(action: toggleMic) {
-                    HStack(spacing: 12) {
-                        Image(systemName: micState.isOn ? "mic.slash.fill" : "mic.fill")
-                            .frame(width: 24)
-                            .accessibilityHidden(true)
-                        ZStack(alignment: .leading) {
-                            Text("Turn on keyboard mic").hidden()
-                            Text("Turn off keyboard mic").hidden()
-                            Text(micState.isOn ? "Turn off keyboard mic" : "Turn on keyboard mic")
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .font(.headline)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 44)
-                }
-                .modifier(PrimaryControlStyle())
-                .disabled(!micState.isOn && isBusy)
-                .accessibilityIdentifier("home.keyboardMic")
-                .accessibilityLabel(micState.isOn ? "Turn off keyboard mic" : "Turn on keyboard mic")
-                .accessibilityValue(micState.title)
-                .accessibilityHint(micState == .recording ? "Finishes and transcribes the current clip, then turns off the microphone." : "")
-
                 VStack(alignment: .leading, spacing: 12) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack {
-                            statusLabel
-                            Spacer(minLength: 8)
-                            timer
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            statusLabel
-                            timer
-                        }
+                    HStack(spacing: 8) {
+                        Image(systemName: microphone == .granted ? "mic.fill" : "mic.slash")
+                            .foregroundStyle(microphone == .denied ? AppTheme.coral : AppTheme.accentDeep)
+                            .accessibilityHidden(true)
+                        Text(microphone.title).font(.headline)
                     }
-                    if micState == .recording {
-                        LiveWaveform(sessionID: RecordingBridgeStore.state.sessionID, dense: true)
-                            .frame(height: 36)
-                    }
-                    Text(micState.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Text(microphone.detail)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if !partialTranscript.isEmpty {
-                        PartialTranscriptPreview(text: partialTranscript, lineLimit: 4)
-                            .accessibilityIdentifier("home.partialTranscript")
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .panelStyle()
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("home.microphoneStatus")
+
+                if microphone == .granted {
+                    Button(action: primaryAction) { actionLabel.font(.subheadline.weight(.semibold)) }
+                        .modifier(SecondaryControlStyle())
+                        .accessibilityIdentifier("home.primaryAction")
+                } else {
+                    Button(action: primaryAction) { actionLabel.font(.headline).padding(.vertical, 12) }
+                        .modifier(PrimaryControlStyle())
+                        .accessibilityIdentifier("home.primaryAction")
+                }
             } secondary: {
                 if let transcriptionUserID, !transcriptionUserID.isEmpty {
                     TranscriptionQuickSettings(userID: transcriptionUserID)
                         .id(transcriptionUserID)
                 }
 
-                RecordingLimitPicker(selection: $durationLimit, isDisabled: isBusy && micState != .recording && micState != .ready)
-
-                Text("While enabled, your microphone stays active in the background. Only clips you record from the keyboard are sent for transcription.")
+                Text("The microphone is on only while you dictate. Only clips you record from the keyboard are sent for transcription.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -647,26 +594,24 @@ struct HomeContent: View {
         }
     }
 
-    private var statusLabel: some View {
-        HStack(spacing: 8) {
-            if micState == .starting || micState == .transcribing {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: micState.isOn ? "mic.fill" : "mic.slash")
-                    .foregroundStyle(micState == .recording ? AppTheme.coral : AppTheme.accentDeep)
-            }
-            Text(micState.title).font(.headline)
+    private var actionLabel: some View {
+        HStack(spacing: 12) {
+            Image(systemName: microphone.actionIcon)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            Text(microphone.actionTitle)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 44)
     }
 
-    @ViewBuilder private var timer: some View {
-        if micState.isOn {
-            Text(RecorderPanel.format(elapsedSeconds))
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("Session elapsed time")
-                .accessibilityValue(RecorderPanel.format(elapsedSeconds))
+    private func primaryAction() {
+        switch microphone {
+        case .undetermined: allowMicrophone()
+        case .denied:
+            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        case .granted: openSetup()
         }
     }
 }
@@ -1453,7 +1398,7 @@ struct KeyboardSetupScreen: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    ScreenTitle(kicker: "Keyboard", title: "Set up voice typing", detail: "VoiceType uses the microphone in the background so you can dictate into text fields in other apps.")
+                    ScreenTitle(kicker: "Keyboard", title: "Set up voice typing", detail: "Dictate into text fields in other apps, without leaving them. The microphone is on only while you dictate.")
 
                     KeyboardToggleIllustration()
                         .accessibilityHidden(true)
@@ -1466,11 +1411,11 @@ struct KeyboardSetupScreen: View {
                         Divider().background(AppTheme.borderSoft)
                         SetupStep(index: "02", title: "Add VoiceType", detail: "Tap Add New Keyboard and choose VoiceType.")
                         Divider().background(AppTheme.borderSoft)
-                        SetupStep(index: "03", title: "Allow Full Access", detail: "Tap VoiceType, then enable Allow Full Access so your keyboard can receive transcripts and control recording.")
+                        SetupStep(index: "03", title: "Allow Full Access", detail: "Tap VoiceType, then enable Allow Full Access so the keyboard can record and transcribe what you say.")
                         Divider().background(AppTheme.borderSoft)
-                        SetupStep(index: "04", title: "Turn on the background microphone", detail: "Return to VoiceType, sign in, and on Home tap Turn on keyboard mic. Allow microphone access when asked. You need credit to transcribe a clip.")
+                        SetupStep(index: "04", title: "Sign in and allow the microphone", detail: "Return to VoiceType, sign in, and on Home tap Allow microphone. You only do this once. You need credit to transcribe a clip.")
                         Divider().background(AppTheme.borderSoft)
-                        SetupStep(index: "05", title: "Dictate in another app", detail: "Open a text field and use the globe key to select VoiceType. Tap the microphone icon to start, then the waveform to finish. Keep that field open until your text appears. You can also copy your transcript from History.")
+                        SetupStep(index: "05", title: "Dictate in another app", detail: "Open a text field and use the globe key to select VoiceType. Tap the microphone icon to start, then the waveform to finish, or hold the microphone while you talk. Keep that field open until your text appears. You can also copy your transcript from History.")
                     }
 
                     Button {
@@ -1487,7 +1432,7 @@ struct KeyboardSetupScreen: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(AppTheme.accentDeep)
-                        Text("The microphone stays active until the selected session ends or you tap Turn off keyboard mic on Home. Only clips you start are sent for transcription. A phone call or another audio interruption can end the session; return to VoiceType to turn it on again. Some apps and secure text fields use the system keyboard instead.")
+                        Text("The microphone is on only while you dictate, and only clips you start are sent for transcription. A clip that could not be transcribed waits in History. Some apps and secure text fields use the system keyboard instead.")
                             .font(.system(size: 12.5, weight: .medium))
                             .lineSpacing(3)
                             .foregroundStyle(AppTheme.inkSoft)
@@ -1591,52 +1536,6 @@ private struct SetupStep: View {
             Spacer()
         }
         .padding(.vertical, 14)
-    }
-}
-
-private struct RecordingLimitPicker: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Binding var selection: RecordingDurationLimit
-    let isDisabled: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Session length")
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(1.8)
-                .textCase(.uppercase)
-                .foregroundStyle(AppTheme.secondary)
-
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    durationPicker.pickerStyle(.menu)
-                } else {
-                    durationPicker.pickerStyle(.segmented)
-                }
-            }
-            .disabled(isDisabled)
-            .frame(minHeight: 44)
-
-            Text("Keeps keyboard mic available for repeated clips. Time starts when you turn on the mic; starting or stopping a clip does not reset it. Changes apply to the current session.")
-                .font(.footnote)
-                .foregroundStyle(AppTheme.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if selection == .always {
-                Text("Forever lasts until you turn off the mic or iOS ends the session.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .opacity(isDisabled ? 0.62 : 1)
-    }
-
-    private var durationPicker: some View {
-        Picker("Session length", selection: $selection) {
-            ForEach(RecordingDurationLimit.allCases) { limit in
-                Text(limit.label).tag(limit)
-            }
-        }
     }
 }
 

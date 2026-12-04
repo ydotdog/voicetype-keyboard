@@ -50,15 +50,15 @@ App 继续访问原来的 `https://voicetype.y.dog`，无须用户升级。更�
 
 ## 用户选择转写模型
 
-- Settings → Transcription mode & model 先选模式：After recording（录完上传，转写完一次显示）、Streaming（默认，录完上传，边转写边显示，见下节）或 Live（边说边发送，说话时就出字，价格更高，见“Live 实时转写”）。键盘跟随同一设置。
+- Settings → Transcription mode & model（以及 Home 快捷菜单）先选模式：After recording（录完上传，转写完一次显示）、Streaming（默认，录完上传，边转写边显示，见下节）或 Live（边说边发送，说话时就出字，价格更高，见“Live 实时转写”）。键盘跟随同一设置。
 - 模型默认为 Automatic，跟随服务默认模型（线上由运营者在模型管理后台设置）。也可以选择目录中的模型；每个模型显示按时长估算的每分钟额度，实际扣费以每条转写显示的金额为准。
 - 模型目录来自无需登录的 `GET /v1/transcription/models`，App 缓存最近一次结果。已停用或不再列出的模型不会发送，录音自动回到 Automatic；服务端也会把已停用的模型换成服务默认模型，未知模型返回 400。
 - 新录音使用当时的选择；失败重试沿用录音时的模型，保证幂等和计费一致。目录中的 `streaming` 表示该模型能否边转写边显示文字（见下节）。
 
 ## 流式转写（边转写边显示）
 
-- 录音结束后仍上传整段音频。支持流式的模型（`gpt-transcribe`、`gpt-4o-mini-transcribe`、`gpt-4o-transcribe`）在服务端转写的同时，把已识别的文字分段发回。App 首页和正在重试的 History 行显示这些文字（VoiceOver 读作 “Heard so far”）；键盘有完全访问时，在顶部品牌行显示预览，只保留最新的文字，键盘高度不变。`whisper-1` 不支持流式，App 按模型目录直接走普通上传；目录未加载时，服务端只在结束时发回结果。
-- 预览是供应商的原始文字，没有经过标点规范化和个人替换。只有最终结果写入 History，并由键盘插入一次，预览从不插入。键盘预览通过 App Group 缓存文件 `Library/Caches/PartialTranscript/partial.json` 传递，带录音会话 ID，只有同一会话的键盘显示。转写完成、失败、取消和退出登录时删除；完成时先删预览，再发布最终结果。
+- 录音结束后仍上传整段音频。支持流式的模型（`gpt-transcribe`、`gpt-4o-mini-transcribe`、`gpt-4o-transcribe`）在服务端转写的同时，把已识别的文字分段发回。正在重试的 History 行显示这些文字（VoiceOver 读作 “Heard so far”）；键盘有完全访问时直接写入当前输入框（见下条）。`whisper-1` 不支持流式，按模型目录直接走普通上传；目录未加载时，服务端只在结束时发回结果。
+- 预览是供应商的原始文字，没有经过标点规范化和个人替换。只有最终结果写入 History。键盘把预览直接写进输入框，文字变了只重写变化的那一段，最终结果到达时替换它；片段失败、无语音或被丢弃时撤回已写入的草稿；用户在说话期间改过输入框（预览不再是光标前的文字）就不再改写，完整文字留在 History 并提示一次。输入框接不了字（换了输入框、没有 Full Access）时，预览才退回显示在按键上方，只保留最新的文字，键盘高度不变。
 - 协议：App 在 `POST /v1/transcriptions` 的表单中加 `stream=true`，请求头加 `Accept: text/event-stream`。未登录、参数无效、余额不足（402）、服务繁忙（503）、同一 key 仍在转写（409）等转写开始前发现的错误，仍是普通 HTTP 错误，处理方式不变。之后返回 200 `text/event-stream`：
   - `event: delta`，`data: {"delta":"…"}`：下一段文字，按顺序拼接。
   - `event: done`，`data:` 与非流式接口相同的 JSON（`id`、`transcript`、`model`、`charge`、`balance`）。
@@ -77,8 +77,8 @@ App 继续访问原来的 `https://voicetype.y.dog`，无须用户升级。更�
 
 设计与取舍见 [REALTIME_TRANSCRIPTION.zh-CN.md](REALTIME_TRANSCRIPTION.zh-CN.md)。
 
-- 用户在 Settings → Transcription mode & model 选 Live 后，App 和键盘从开始录音起就通过 WebSocket 把音频发到服务端；服务端用运营者的 OpenAI 密钥转发到 Realtime API，并把已识别的文字发回。预览的显示位置与流式转写相同，最终结果只插入一次。默认模式仍是 Streaming，Live 要用户自己选。
-- 选 Live 时设置页还有 Live model（Automatic 跟随服务默认，或选目录中的实时模型）和 Upload model（Live 不可用或没有完成时上传用的模型）。Live 不可用时设置页说明原因，录音按 Streaming 上传。低数据模式下 App 不用 Live，直接上传。
+- 用户在 Settings → Transcription mode & model（或 Home）选 Live 后，键盘在单次录音期间（麦克风打开的同时）直接通过 WebSocket 把音频发到服务端；服务端用运营者的 OpenAI 密钥转发到 Realtime API，并把已识别的文字发回。主 App 不录音、不开后台音频。键盘把实时预览直接写进当前输入框，最终结果到达时替换它（失败、无语音或被丢弃时撤回已写入的草稿）。默认模式仍是 Streaming，Live 要用户自己选。
+- 选 Live 时设置页与 Home 还有 Live model（Automatic 跟随服务默认，或选目录中的实时模型）和 Upload model（Live 不可用或没有完成时上传用的模型）。Live 不可用时设置页说明原因，录音按 Streaming 上传。低数据模式下键盘不用 Live，直接上传。
 - 模型与价格（已含 `COST_MARKUP_BPS=7143`；按发给 OpenAI 的音频时长计费，完成的录音最少按 1 秒）：
 
   | 模型 | 出字时机 | 每分钟 |
@@ -90,13 +90,13 @@ App 继续访问原来的 `https://voicetype.y.dog`，无须用户升级。更�
 - 模型目录 `GET /v1/transcription/models` 新增 `realtime`：`available`、`default_model`、`models`（`id`、`name`、`recommended`、`live_only`、`text_timing`、`retires_on`、`pricing_basis: "audio_minutes"`、`credit_units_per_minute`、`formatted_per_minute`）。目录请求不带账号，所以 `available` 只看开关和密钥，不看用户名单。旧版 App 忽略这个字段。
 - 协议：`wss://voicetype.y.dog/v1/realtime/transcriptions`，子协议 `voicetype.realtime.v1`。
   - 握手带 `Authorization: Bearer …` 和 `Idempotency-Key`（与这段录音上传时用的 key 相同）。缺子协议或登录无效时在握手前以 1008 拒绝，App 当作旧服务端，直接上传。
-  - App 先发 JSON `{"type":"start","format":"pcm_s16le_24000_mono", "model", "language", "preferred_languages", "vocabulary"}`（提示字段与上传表单相同，都是字符串），然后每 100 ms 发一帧二进制 PCM（24 kHz 单声道 16 位，4,800 字节）。停止时发 `{"type":"commit","audio_seconds":…}`，取消时发 `{"type":"cancel"}`。
+  - 键盘先发 JSON `{"type":"start","format":"pcm_s16le_24000_mono", "model", "language", "preferred_languages", "vocabulary"}`（提示字段与上传表单相同，都是字符串），同时把采集到的单声道 PCM 经 `LivePCMConverter` 重采样为 24 kHz 单声道 16 位并每 100 ms 发一帧二进制 PCM（4,800 字节），本地并行继续写 `.m4a` 安全网。停止时保留约 0.15 秒尾音后冲刷尾帧再发 `{"type":"commit","audio_seconds":…}`，取消或过短丢弃时发 `{"type":"cancel"}`。
   - 服务端发 `ready`（`session_id`、`model`、`text_timing`、`credit_units_per_minute`）、`partial`（到目前为止的文字，最多 500 字，带 `truncated`）、`done`（与上传接口相同的结果）或 `error`（`status`、`code`、`detail`，可能带 `retry_after`），然后关闭连接。
 - 计费（运营者决定：按实时价收费；失败和取消的成本由用户承担；不申请零数据保留）：
   - 开始时预留 1 分钟费用（至少 20,000 credits），之后约每分钟追加一次，始终比已发送的音频多留 15 秒；余额不够追加一分钟时预留剩下的全部。余额不够开始时返回 `insufficient_credit`，中途用完返回 `credit_exhausted`。
   - 完成：按发送的音频秒数扣一次，结果写入 History 和账单，`model` 是实时模型。同一个 key 再上传时直接返回这条结果，不重复扣费。
   - 取消、App 断开、App 发来格式不对的消息（`protocol_error`）、供应商错误、超时、余额用完等没有完成的会话：已发给 OpenAI 的音频按 Live 价格扣费，账单描述为 `<模型> live transcription (unfinished)`，不保存文字。只有 `no_speech`、`server_restarting`（服务端收到停止信号之后才算）、`internal_error` 不扣费。
-  - Live 没有完成时，App 用同一个 key 上传录音，按 Upload model 再扣一次，这段录音两次都计费。
+  - Live 无法启动、出错或超时时，键盘用同一个 `Idempotency-Key`、Upload model 和约 40 秒 `patience` 上传本地 `.m4a`（服务端仍在完成 Live 时等 409 + `Retry-After` 直接复放结果，不重复扣费；Live 确实未完成时则按 Upload model 再扣一次，这段录音两次都计费）。如果在 `commit` 完成前键盘被收起或结束，本地 `.m4a` 已保存在 `KeyboardClipInbox`，主 App 接管到 History 后仍用同一个 key 重试。
   - 上传与 Live 争用同一个 key：Live 已 commit（App 已停止录音）时，上传收到 409 和 `Retry-After`，等 Live 结果；还没 commit 时上传接管，Live 会话结束。接管时，Live 已发的音频照样按 Live 价格扣费：按账本余额封顶，不受这次上传自己的预留影响（2026-11-20 修复并部署；之前上传把余额全部预留时，这部分没有扣到）。
 - 限制：单段最长 600 秒；连接后 10 秒内要收到 `start`；OpenAI 会话 10 秒内要就绪；15 秒没有任何消息就断开；会话最长 660 秒；commit 后 30 秒内要出结果。单帧不超过 32 KB；发送速度不能超过实时的 1.5 倍（连接期间缓冲的最多 15 秒音频可以一次补发）；OpenAI 会话就绪前最多缓存 20 秒音频。App 端积压超过 10 秒，或停止后 15 秒仍没有结果，就改为上传。
 - 环境变量（都有默认值，`backend.env` 不设也能运行；修改后重新创建 backend 才生效，会结束进行中的会话）：
@@ -136,7 +136,7 @@ App 继续访问原来的 `https://voicetype.y.dog`，无须用户升级。更�
 - 日志：`realtime_completed`（`audio_seconds`、`turns`、`cost_usd_micros`）、`realtime_ended`（`code`、`audio_seconds`、`cost_usd_micros`）、`realtime_provider_error`、`realtime_upstream_closed`、`realtime_failed`。账单中带 `(unfinished)` 的是没有完成、按已发送音频扣费的会话。
 - 隐私：Live 经 OpenAI Realtime API，OpenAI 可能保留音频和文字最多 30 天用于滥用监控。设置页的 Live 说明和 `docs/PRIVACY_POLICY.md` 已写明；公开隐私页（apeonwheels.com/voicetype/privacy/）要在含 Live 的版本上架前用 `website/build_company_pages.py` 重建并发布。
 - 发布顺序：先部署服务端，确认 `GET /v1/transcription/models` 返回 `realtime.available: true`，再上传 TestFlight。旧版 App 不用 Live，不受影响；新版 App 遇到没有 Live 的服务端会直接上传。
-- 真机待验证：录音同时用 AVAudioEngine 取 24 kHz 音频（与 AVAudioRecorder 并行、在后台启动）；WebSocket 子协议头；Caddy 转发 WebSocket；低数据模式改为上传；OpenAI 的真实事件和延迟；名单外的账号第一次录音会先连接再上传。用不含私人内容的短录音确认：预览随说话出现，最终文字只插入一次，账单只有一条 Live 记录。
+- 真机待验证：键盘扩展进程内同时跑隐藏 `WKWebView` 麦克风采集、`AVAudioFile` 编码、`LivePCMConverter` 重采样与原生 `URLSessionWebSocketTask` 时的内存余量；WebSocket 子协议头；Caddy 转发 WebSocket；低数据模式改为上传；OpenAI 的真实事件和延迟；名单外的账号第一次录音会先连接再上传。用不含私人内容的短录音确认：文字随说话直接出现在输入框，最终文字替换草稿，失败/无语音时撤回草稿，账单只有一条 Live 记录。
 
 ## 转写失败与静音录音
 

@@ -3,15 +3,14 @@ import Foundation
 import Testing
 @testable import VoiceType
 
-// Live sessions run against a fake socket and microphone tap, and uploads against an
-// in-process URLProtocol stub: nothing reaches the network, the microphone or the service.
+// Live sessions run against a fake socket: nothing reaches the network,
+// the microphone or the service.
 @Suite(.serialized)
 @MainActor
 struct LiveTranscriptionTests {
     private let ownerID = "dddddddd-1111-4444-8888-dddddddddddd"
     private static let cancelMessage = #"{"type":"cancel"}"#
     private static let noSpeechDetail = "No speech was detected in this recording. Nothing was charged."
-    private static let pendingDetail = "This recording is still being transcribed. Retry in up to 30 seconds."
 
     // MARK: Messages
 
@@ -38,6 +37,21 @@ struct LiveTranscriptionTests {
         for (seconds, expected) in cases {
             #expect(LiveTranscriptionSession.commitMessage(audioSeconds: seconds) == #"{"type":"commit","audio_seconds":\#(expected)}"#)
         }
+    }
+
+    @Test func theLiveRequestUsesTheServiceSocketAndRequestKey() throws {
+        let id = UUID()
+        let request = try BackendClient.liveTranscriptionRequest(token: "live-test-token", requestID: id)
+        let configured = (Bundle.main.object(forInfoDictionaryKey: "VoiceTypeBackendURL") as? String).flatMap { URL(string: $0) }
+        let base = try #require(configured)
+        let url = try #require(request.url)
+        #expect(url.scheme == (base.scheme == "http" ? "ws" : "wss"))
+        #expect(url.host() == base.host())
+        #expect(url.path().hasSuffix("/v1/realtime/transcriptions"))
+        #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == id.uuidString)
+        #expect(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol") == "voicetype.realtime.v1")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer live-test-token")
+        #expect(!request.allowsConstrainedNetworkAccess)
     }
 
     // MARK: Session
@@ -256,9 +270,9 @@ struct LiveTranscriptionTests {
         #expect(recording.sentTexts.last == Self.cancelMessage)
     }
 
-    // MARK: Microphone audio
+    // MARK: PCM conversion
 
-    @Test func convertsMicrophoneFormatsToFramesOfTheServiceAudio() throws {
+    @Test func convertsAudioFormatsToFramesOfTheServiceAudio() throws {
         let formats: [(rate: Double, channels: AVAudioChannelCount)] = [
             (48_000, 1), (44_100, 1), (16_000, 1), (48_000, 2),
         ]
@@ -301,479 +315,7 @@ struct LiveTranscriptionTests {
         #expect(!converter.heardSignal)
     }
 
-    // MARK: Recording controller
-
-    @Test func liveRecordingUsesTheLiveTranscriptWithoutUploading() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        #expect(controller.isRecording)
-        #expect(fixture.liveModelRequests == [ownerID])
-        let live = try #require(fixture.transports.last)
-        #expect(live.token == "live-test-\(ownerID)")
-        let audio = try #require(fixture.audio)
-        #expect(audio.isCapturing)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        let first = try #require(live.transport.sentTexts.first)
-        let start = try Self.object(first)
-        #expect(start["model"] as? String == "gpt-live-transcribe")
-
-        audio.speak(Data(repeating: 1, count: 4_800), Data(repeating: 2, count: 4_800))
-        try await eventually { live.transport.sentFrames.count == 2 }
-        live.transport.deliver(#"{"type":"partial","text":"Hello wor"}"#)
-        try await eventually { controller.partialTranscript == "Hello wor" }
-
-        try #require(fixture.recorders.first).capturedTime = 2
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { live.transport.sentTexts.count == 2 }
-        #expect(live.transport.sentTexts.last == #"{"type":"commit","audio_seconds":2.00}"#)
-        // The tap's last, shorter frame goes out before the commit.
-        #expect(live.transport.sentFrames.count == 3)
-        #expect(audio.stopCount == 1)
-        #expect(controller.isProcessing)
-        #expect(controller.partialTranscript == "Hello wor")
-        // The recording is kept until the live transcript arrives.
-        #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings[live.requestID] != nil)
-
-        try live.transport.deliver(Self.doneEvent(id: "live-standard", transcript: "Hello world."))
-        await stop.value
-        #expect(controller.lastTranscript.id == "live-standard")
-        #expect(controller.lastTranscript.text == "Hello world.")
-        #expect(controller.partialTranscript.isEmpty)
-        #expect(fixture.uploads.isEmpty)
-        #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings[live.requestID] == nil)
-        #expect(live.transport.isClosed)
-        #expect(!controller.isProcessing)
-    }
-
-    @Test func liveSilenceThatTheTapHeardDiscardsTheRecording() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-        let before = controller.lastTranscript
-
-        await controller.startRecording(account: account)
-        let live = try #require(fixture.transports.last)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        try #require(fixture.recorders.first).capturedTime = 2
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { live.transport.sentTexts.count == 2 }
-        try live.transport.deliver(Self.errorEvent(code: "no_speech", status: 422, detail: Self.noSpeechDetail))
-        await stop.value
-
-        #expect(controller.errorMessage == Self.noSpeechDetail)
-        #expect(fixture.uploads.isEmpty)
-        #expect(controller.failedTranscriptions.isEmpty)
-        #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings.isEmpty)
-        #expect(controller.lastTranscript == before)
-    }
-
-    @Test func liveSilenceThatTheTapMissedIsUploaded() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        fixture.heardSignal = false
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        let live = try #require(fixture.transports.last)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        try #require(fixture.recorders.first).capturedTime = 2
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { live.transport.sentTexts.count == 2 }
-        try live.transport.deliver(Self.errorEvent(code: "no_speech", status: 422, detail: Self.noSpeechDetail))
-        try await eventually { fixture.uploads == [live.requestID] }
-        fixture.respond(to: live.requestID, with: .success(Self.response("upload-1", transcript: "Quiet words.")))
-        await stop.value
-
-        #expect(controller.lastTranscript.id == "upload-1")
-        #expect(controller.errorMessage == nil)
-    }
-
-    @Test func aDroppedLiveSessionUploadsWithTheSameRequestAndHints() async throws {
-        let preferences = DictationPreferences(
-            languages: [.english], words: [PersonalVocabularyWord(text: "VoiceType", learned: false)], mode: .live
-        )
-        DictationPreferencesStore.save(preferences, userID: ownerID)
-        defer { DictationPreferencesStore.clear(userID: ownerID) }
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        let live = try #require(fixture.transports.last)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        let first = try #require(live.transport.sentTexts.first)
-        let start = try Self.object(first)
-        #expect(start["preferred_languages"] as? String == #"["en"]"#)
-        #expect(start["vocabulary"] as? String == #"["VoiceType"]"#)
-
-        live.transport.fail(URLError(.networkConnectionLost))
-        try await eventually { live.transport.isClosed }
-        try #require(fixture.recorders.first).capturedTime = 3
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { fixture.uploads == [live.requestID] }
-        let queued = RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings[live.requestID]
-        #expect(queued?.context == DictationContext(languages: ["en"], vocabulary: ["VoiceType"]))
-        fixture.respond(to: live.requestID, with: .success(Self.response("upload-2", transcript: "VoiceType rocks.")))
-        await stop.value
-        #expect(controller.lastTranscript.id == "upload-2")
-    }
-
-    @Test func aControllerWithoutALiveTransportOnlyUploads() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller(live: false)
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        #expect(controller.isRecording)
-        #expect(fixture.liveModelRequests.isEmpty)
-        #expect(fixture.audioSources.isEmpty)
-        try #require(fixture.recorders.first).capturedTime = 3
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { fixture.uploads.count == 1 }
-        let id = try #require(fixture.uploads.first)
-        fixture.respond(to: id, with: .success(Self.response("upload-3", transcript: "Uploaded.")))
-        await stop.value
-        #expect(controller.lastTranscript.id == "upload-3")
-    }
-
-    @Test func anUploadModeNeverConnects() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        fixture.liveModelName = nil
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        #expect(controller.isRecording)
-        #expect(fixture.liveModelRequests == [ownerID])
-        #expect(fixture.transports.isEmpty)
-        #expect(fixture.audioSources.isEmpty)
-        try #require(fixture.recorders.first).capturedTime = 3
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { fixture.uploads.count == 1 }
-        let id = try #require(fixture.uploads.first)
-        fixture.respond(to: id, with: .success(Self.response("upload-6", transcript: "Uploaded.")))
-        await stop.value
-        #expect(controller.lastTranscript.id == "upload-6")
-    }
-
-    @Test func aServiceWithoutLiveTranscriptionStopsLaterAttempts() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        let live = try #require(fixture.transports.last)
-        try live.transport.deliver(Self.errorEvent(code: "realtime_unavailable", status: 403))
-        try await eventually { live.transport.isClosed }
-        try #require(fixture.recorders.first).capturedTime = 3
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { fixture.uploads == [live.requestID] }
-        fixture.respond(to: live.requestID, with: .success(Self.response("upload-4", transcript: "Uploaded.")))
-        await stop.value
-        #expect(controller.lastTranscript.id == "upload-4")
-
-        await controller.startRecording(account: account)
-        #expect(controller.isRecording)
-        #expect(fixture.transports.count == 1)
-        #expect(fixture.audioSources.count == 1)
-        #expect(fixture.liveModelRequests == [ownerID])
-    }
-
-    @Test func cancellingALiveRecordingSendsACancelAndUploadsNothing() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        let live = try #require(fixture.transports.last)
-        let audio = try #require(fixture.audio)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        audio.speak(Data(repeating: 1, count: 4_800))
-        try await eventually { live.transport.sentFrames.count == 1 }
-        controller.cancel()
-
-        try await eventually { live.transport.isClosed }
-        #expect(live.transport.sentTexts.count == 2)
-        #expect(live.transport.sentTexts.last == Self.cancelMessage)
-        // The tap's last frame arrives after the cancel and stays on the phone.
-        #expect(live.transport.sentFrames.count == 1)
-        #expect(audio.stopCount == 1)
-        #expect(fixture.uploads.isEmpty)
-        #expect(!controller.isRecording)
-    }
-
-    @Test func aShortKeyboardClipCancelsItsLiveSession() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startKeyboardReady(account: account)
-        #expect(controller.isKeyboardReady)
-        let recorder = try #require(fixture.recorders.first)
-        recorder.capturedTime = 4
-        RecordingBridgeStore.requestStartClip()
-        try await eventually { controller.isKeyboardRecording }
-        let live = try #require(fixture.transports.last)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        recorder.capturedTime = 4.1
-        await controller.stopAndTranscribe(account: account)
-
-        try await eventually { live.transport.isClosed }
-        #expect(live.transport.sentTexts.count == 2)
-        #expect(live.transport.sentTexts.last == Self.cancelMessage)
-        #expect(live.transport.sentFrames.isEmpty)
-        #expect(fixture.exportRanges.isEmpty)
-        #expect(fixture.uploads.isEmpty)
-        #expect(controller.isKeyboardReady)
-    }
-
-    @Test func aKeyboardClipPreviewsAndInsertsTheLiveTranscript() async throws {
-        PartialTranscriptStore.clear()
-        defer { PartialTranscriptStore.clear() }
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startKeyboardReady(account: account)
-        let recorder = try #require(fixture.recorders.first)
-        recorder.capturedTime = 4
-        RecordingBridgeStore.requestStartClip()
-        try await eventually { controller.isKeyboardRecording }
-        let sessionID = RecordingBridgeStore.state.sessionID
-        let live = try #require(fixture.transports.last)
-        live.transport.deliver(#"{"type":"partial","text":"Hello"}"#)
-        try await eventually { PartialTranscriptStore.latest(for: sessionID)?.text == "Hello" }
-
-        recorder.capturedTime = 9
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { live.transport.sentTexts.count == 2 }
-        #expect(live.transport.sentTexts.last == #"{"type":"commit","audio_seconds":5.00}"#)
-        #expect(controller.isKeyboardTranscribing)
-        #expect(PartialTranscriptStore.latest(for: sessionID)?.text == "Hello")
-
-        try live.transport.deliver(Self.doneEvent(id: "live-keyboard", transcript: "Hello keyboard."))
-        await stop.value
-        #expect(SharedTranscriptStore.latest.id == "live-keyboard")
-        #expect(SharedTranscriptStore.latest.text == "Hello keyboard.")
-        #expect(fixture.exportRanges.isEmpty)
-        #expect(fixture.uploads.isEmpty)
-        #expect(PartialTranscriptStore.latest(for: sessionID) == nil)
-        #expect(controller.isKeyboardReady)
-    }
-
-    @Test func aKeyboardClipTheServiceCouldNotFinishIsExportedAndUploaded() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startKeyboardReady(account: account)
-        let recorder = try #require(fixture.recorders.first)
-        recorder.capturedTime = 4
-        RecordingBridgeStore.requestStartClip()
-        try await eventually { controller.isKeyboardRecording }
-        let live = try #require(fixture.transports.last)
-        try await eventually { live.transport.sentTexts.count == 1 }
-        recorder.capturedTime = 9
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { live.transport.sentTexts.count == 2 }
-        try live.transport.deliver(Self.errorEvent(code: "provider_error"))
-
-        try await eventually { fixture.exportContinuation != nil }
-        #expect(fixture.exportRanges.last?.start == 4)
-        #expect(fixture.exportRanges.last?.duration == 5)
-        try fixture.finishExport()
-        try await eventually { fixture.uploads == [live.requestID] }
-        fixture.respond(to: live.requestID, with: .success(Self.response("upload-keyboard", transcript: "Uploaded clip.")))
-        await stop.value
-        #expect(SharedTranscriptStore.latest.id == "upload-keyboard")
-        #expect(controller.isKeyboardReady)
-    }
-
-    @Test func aMicrophoneTapThatCannotStartLeavesTheRecordingToUpload() async throws {
-        let fixture = try LiveFixture()
-        defer { fixture.cleanUp() }
-        fixture.audioStartError = RecorderError.failedToStart
-        let account = AccountStore(backend: LiveTestAccountBackend())
-        defer { account.signOut() }
-        account.apply(auth: auth())
-        let controller = fixture.controller()
-        defer { controller.cancel() }
-
-        await controller.startRecording(account: account)
-        #expect(controller.isRecording)
-        let live = try #require(fixture.transports.last)
-        try await eventually { live.transport.isClosed }
-        #expect(live.transport.sentTexts == [Self.cancelMessage])
-
-        try #require(fixture.recorders.first).capturedTime = 3
-        let stop = Task { await controller.stopAndTranscribe(account: account) }
-        try await eventually { fixture.uploads.count == 1 }
-        let id = try #require(fixture.uploads.first)
-        #expect(id != live.requestID)
-        fixture.respond(to: id, with: .success(Self.response("upload-5", transcript: "Uploaded.")))
-        await stop.value
-        #expect(controller.lastTranscript.id == "upload-5")
-    }
-
-    // MARK: Upload after a live session
-
-    @Test func anUploadWaitsForTheLiveSessionToFinish() async throws {
-        let id = UUID()
-        let file = try Self.recordingFile()
-        let session = Self.stubSession()
-        defer {
-            session.invalidateAndCancel()
-            LiveUploadStub.shared.clear(id)
-            try? FileManager.default.removeItem(at: file)
-        }
-        let pending = try JSONSerialization.data(withJSONObject: ["detail": Self.pendingDetail])
-        let finished = try Data(Self.transcriptJSON(id: "live-finished", transcript: "Finished live.").utf8)
-        LiveUploadStub.shared.stub(id, [
-            .init(status: 409, retryAfter: "1", body: pending),
-            .init(status: 200, retryAfter: nil, body: finished),
-        ])
-
-        let started = Date()
-        let response = try await BackendClient.transcribe(
-            fileURL: file, duration: 2, token: "live-test-token", requestID: id, patience: 5, session: session
-        )
-        #expect(response.id == "live-finished")
-        #expect(response.transcript == "Finished live.")
-        #expect(LiveUploadStub.shared.requests(for: id).count == 2)
-        #expect(Date().timeIntervalSince(started) >= 0.9)
-    }
-
-    @Test func anImpatientUploadReportsTheLiveSessionStillRunning() async throws {
-        let id = UUID()
-        let file = try Self.recordingFile()
-        let session = Self.stubSession()
-        defer {
-            session.invalidateAndCancel()
-            LiveUploadStub.shared.clear(id)
-            try? FileManager.default.removeItem(at: file)
-        }
-        let pending = try JSONSerialization.data(withJSONObject: ["detail": Self.pendingDetail])
-        LiveUploadStub.shared.stub(id, [.init(status: 409, retryAfter: "30", body: pending)])
-
-        do {
-            _ = try await BackendClient.transcribe(
-                fileURL: file, duration: 2, token: "live-test-token", requestID: id, session: session
-            )
-            Issue.record("A pending live session should fail an upload without patience")
-        } catch let error as BackendClientError {
-            guard case let .httpError(status, message, _, _) = error else {
-                Issue.record("Unexpected error \(error)")
-                return
-            }
-            #expect(status == 409)
-            #expect(message == Self.pendingDetail)
-            #expect(error.localizedDescription == Self.pendingDetail)
-        }
-        #expect(LiveUploadStub.shared.requests(for: id).count == 1)
-    }
-
-    @Test func aConflictWithoutRetryAfterIsNotRetried() async throws {
-        let id = UUID()
-        let file = try Self.recordingFile()
-        let session = Self.stubSession()
-        defer {
-            session.invalidateAndCancel()
-            LiveUploadStub.shared.clear(id)
-            try? FileManager.default.removeItem(at: file)
-        }
-        let conflict = try JSONSerialization.data(withJSONObject: ["detail": "This request key was already used."])
-        LiveUploadStub.shared.stub(id, [.init(status: 409, retryAfter: nil, body: conflict)])
-
-        await #expect(throws: BackendClientError.self) {
-            _ = try await BackendClient.transcribe(
-                fileURL: file, duration: 2, token: "live-test-token", requestID: id, patience: 5, session: session
-            )
-        }
-        #expect(LiveUploadStub.shared.requests(for: id).count == 1)
-    }
-
-    @Test func theLiveRequestUsesTheServiceSocketAndRequestKey() throws {
-        let id = UUID()
-        let request = try BackendClient.liveTranscriptionRequest(token: "live-test-token", requestID: id)
-        let configured = (Bundle.main.object(forInfoDictionaryKey: "VoiceTypeBackendURL") as? String).flatMap { URL(string: $0) }
-        let base = try #require(configured)
-        let url = try #require(request.url)
-        #expect(url.scheme == (base.scheme == "http" ? "ws" : "wss"))
-        #expect(url.host() == base.host())
-        #expect(url.path().hasSuffix("/v1/realtime/transcriptions"))
-        #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == id.uuidString)
-        #expect(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol") == "voicetype.realtime.v1")
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer live-test-token")
-        #expect(!request.allowsConstrainedNetworkAccess)
-    }
-
     // MARK: Preferences
-
-    @Test func savedModeDecodesSafely() throws {
-        let unknown = try JSONDecoder().decode(
-            DictationPreferences.self, from: Data(#"{"mode":"telepathy","liveModel":"gpt-transcribe"}"#.utf8)
-        )
-        #expect(unknown.mode == .streaming)
-        #expect(unknown.liveModel == "gpt-transcribe")
-
-        let live = DictationPreferences(mode: .live, liveModel: "gpt-live-transcribe")
-        let roundTrip = try JSONDecoder().decode(DictationPreferences.self, from: JSONEncoder().encode(live))
-        #expect(roundTrip == live)
-
-        #expect(DictationPreferences().mode == .streaming)
-        let older = try JSONDecoder().decode(DictationPreferences.self, from: Data(#"{"languages":["en"]}"#.utf8))
-        #expect(older.mode == .streaming)
-        #expect(older.liveModel == nil)
-        let english: [DictationLanguage] = [.english]
-        #expect(older.languages == english)
-    }
 
     @Test func liveModelFollowsTheChoiceAndTheCatalog() {
         let live = DictationPreferences(mode: .live)
@@ -793,34 +335,6 @@ struct LiveTranscriptionTests {
         #expect(live.resolvedLiveModel(in: Self.catalog(live: nil)) == nil)
         #expect(live.resolvedLiveModel(in: Self.catalog(live: [])) == nil)
         #expect(live.resolvedLiveModel(in: nil) == nil)
-    }
-
-    @Test func catalogDecodesLiveModelsWhenTheServiceListsThem() throws {
-        let older = try JSONDecoder().decode(TranscriptionModelCatalog.self, from: Data("""
-        {"default_model":"gpt-transcribe","default_model_name":"GPT Transcribe","models":[
-          {"id":"gpt-transcribe","name":"GPT Transcribe","recommended":true,"streaming":true,"retires_on":null,
-           "pricing_basis":"provider_audio_price","credit_units_per_minute":7715,"formatted_per_minute":"About 7,715 credits"}
-        ]}
-        """.utf8))
-        #expect(older.realtime == nil)
-
-        let current = try JSONDecoder().decode(TranscriptionModelCatalog.self, from: Data("""
-        {"default_model":"gpt-transcribe","default_model_name":"GPT Transcribe","models":[],
-         "realtime":{"available":true,"default_model":"gpt-live-transcribe","models":[
-           {"id":"gpt-live-transcribe","name":"GPT Live Transcribe","recommended":true,"live_only":true,
-            "text_timing":"while_speaking","retires_on":null,"pricing_basis":"audio_minutes",
-            "credit_units_per_minute":29144,"formatted_per_minute":"29,144 credits/min"}
-         ]}}
-        """.utf8))
-        let realtime = try #require(current.realtime)
-        #expect(realtime.available)
-        #expect(realtime.defaultModel == "gpt-live-transcribe")
-        let model = try #require(realtime.models.first)
-        #expect(model.liveOnly)
-        #expect(model.textTiming == "while_speaking")
-        #expect(model.retiresOn == nil)
-        #expect(model.creditUnitsPerMinute == 29_144)
-        #expect(model.formattedPerMinute == "29,144 credits/min")
     }
 
     @Test func storedLiveModelNeedsTheSavedCatalog() throws {
@@ -916,22 +430,32 @@ struct LiveTranscriptionTests {
         #expect(recorded == "gpt-transcribe")
     }
 
-    @Test func eachModeHasACaption() {
-        let titles = TranscriptionMode.allCases.map(TranscriptionModelSettingsView.title(for:))
-        #expect(titles == ["After recording", "Streaming", "Live"])
-        for mode in TranscriptionMode.allCases {
-            #expect(!TranscriptionModelSettingsView.caption(for: mode).isEmpty)
-        }
-        #expect(TranscriptionModelSettingsView.liveFooter.contains("30 days"))
-        #expect(TranscriptionModelSettingsView.liveFooter.contains("even if you cancel"))
+    @Test func homeNamesTheLiveAndUploadModelsNewRecordingsUse() {
+        let catalog = Self.catalog()
+        var preferences = DictationPreferences()
+        // Automatic names the model it stands for.
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: nil) == "Automatic")
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: Self.catalog(available: false)) == "Automatic")
+
+        preferences.model = "gpt-transcribe"
+        preferences.liveModel = "gpt-transcribe"
+        #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == "gpt-transcribe")
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "GPT Transcribe")
+        #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == "gpt-transcribe")
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "gpt-transcribe")
+
+        // A choice the service no longer lists reads as Automatic, as it records.
+        preferences.model = "retired"
+        preferences.liveModel = "retired"
+        #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == nil)
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
+        #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == nil)
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
     }
 
     // MARK: Helpers
-
-    private func auth() -> AuthResponse {
-        AuthResponse(token: "live-test-\(ownerID)", user: UserProfile(id: ownerID, email: nil),
-                     balance: BalancePayload(balanceUSDMicros: 100_000, balanceCreditUnits: 100_000, formatted: "100,000 credits"))
-    }
 
     private func eventually(
         _ condition: () -> Bool,
@@ -954,14 +478,6 @@ struct LiveTranscriptionTests {
         ) { text in
             heard?.texts.append(text)
         }
-    }
-
-    private static func response(_ id: String, transcript: String) -> TranscriptionResponse {
-        TranscriptionResponse(
-            id: id, transcript: transcript, model: "gpt-live-transcribe",
-            charge: ChargePayload(costUSDMicros: 486, costCreditUnits: 486, formatted: "486 credits", pricingBasis: "provider_realtime_price"),
-            balance: BalancePayload(balanceUSDMicros: 99_514, balanceCreditUnits: 99_514, formatted: "99,514 credits")
-        )
     }
 
     private static func transcriptJSON(id: String, transcript: String, type: String? = nil) throws -> String {
@@ -1015,31 +531,6 @@ struct LiveTranscriptionTests {
         }
     }
 
-    @Test func homeNamesTheModelsNewRecordingsUse() {
-        let catalog = Self.catalog()
-        var preferences = DictationPreferences()
-        // Automatic names the model it stands for.
-        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
-        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
-        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: nil) == "Automatic")
-        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: Self.catalog(available: false)) == "Automatic")
-
-        preferences.model = "gpt-transcribe"
-        preferences.liveModel = "gpt-transcribe"
-        #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == "gpt-transcribe")
-        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "GPT Transcribe")
-        #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == "gpt-transcribe")
-        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "gpt-transcribe")
-
-        // A choice the service no longer lists reads as Automatic, as it records.
-        preferences.model = "retired"
-        preferences.liveModel = "retired"
-        #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == nil)
-        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
-        #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == nil)
-        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
-    }
-
     private static func catalog(
         available: Bool = true, defaultLive: String = "gpt-live-transcribe",
         live: [String]? = ["gpt-live-transcribe", "gpt-transcribe"]
@@ -1065,7 +556,7 @@ struct LiveTranscriptionTests {
         )
     }
 
-    /// A 440 Hz tone on every channel, in the tap's usual 4,096-frame buffers.
+    /// A 440 Hz tone on every channel, in 4,096-frame buffers.
     private static func tone(format: AVAudioFormat, seconds: Double, amplitude: Float) throws -> [AVAudioPCMBuffer] {
         var remaining = Int(format.sampleRate * seconds)
         var position = 0
@@ -1086,18 +577,6 @@ struct LiveTranscriptionTests {
             remaining -= count
         }
         return buffers
-    }
-
-    private static func recordingFile() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("live-upload-\(UUID().uuidString).m4a")
-        try Data("inert live upload audio".utf8).write(to: url)
-        return url
-    }
-
-    private static func stubSession() -> URLSession {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [LiveUploadURLProtocol.self]
-        return URLSession(configuration: configuration)
     }
 }
 
@@ -1225,35 +704,6 @@ private final class FakeLiveTransport: LiveTranscriptionTransport, @unchecked Se
     }
 }
 
-/// A microphone tap the test speaks into.
-private final class FakeLiveAudio: LiveAudioSource, @unchecked Sendable {
-    var startError: (any Error)?
-    var heardSignal = true
-    /// What the tap still delivers when it stops: the last, shorter frame.
-    var framesOnStop: [Data] = []
-    private(set) var isCapturing = false
-    private(set) var stopCount = 0
-    private var onFrame: (@Sendable (Data) -> Void)?
-
-    func start(onFrame: @escaping @Sendable (Data) -> Void) throws {
-        if let startError { throw startError }
-        self.onFrame = onFrame
-        isCapturing = true
-    }
-
-    func speak(_ frames: Data...) {
-        for frame in frames { onFrame?(frame) }
-    }
-
-    func stop() {
-        stopCount += 1
-        guard isCapturing else { return }
-        isCapturing = false
-        for frame in framesOnStop { onFrame?(frame) }
-        onFrame = nil
-    }
-}
-
 private final class FrameCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var frames: [Data] = []
@@ -1268,193 +718,4 @@ private final class FrameCollector: @unchecked Sendable {
 @MainActor
 private final class Heard {
     var texts: [String] = []
-}
-
-@MainActor
-private final class LiveFixture {
-    static let audioBytes = Data("finalized live test audio".utf8)
-    let directory: URL
-    let recoveryDirectory: URL
-    var recorders: [LiveTestRecorder] = []
-    var exportContinuation: CheckedContinuation<Void, Error>?
-    var exportOutputURL: URL?
-    var exportRanges: [(start: TimeInterval, duration: TimeInterval)] = []
-    var uploads: [UUID] = []
-    var pendingUploads: [(id: UUID, continuation: CheckedContinuation<TranscriptionResponse, Error>)] = []
-    var transports: [(token: String, requestID: UUID, transport: FakeLiveTransport)] = []
-    var audioSources: [FakeLiveAudio] = []
-    /// What the saved settings choose; nil uploads.
-    var liveModelName: String? = "gpt-live-transcribe"
-    var liveModelRequests: [String] = []
-    var heardSignal = true
-    var audioStartError: (any Error)?
-    var framesOnStop = [Data(repeating: 1, count: 2_400)]
-
-    var transport: FakeLiveTransport? { transports.last?.transport }
-    var audio: FakeLiveAudio? { audioSources.last }
-
-    init() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("live-transcription-\(UUID().uuidString)")
-        recoveryDirectory = directory.appendingPathComponent("pending", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    }
-
-    func controller(live: Bool = true) -> RecordingController {
-        let liveTransport: ((String, UUID) throws -> any LiveTranscriptionTransport)?
-        if live {
-            liveTransport = { [self] token, requestID in
-                let transport = FakeLiveTransport()
-                transports.append((token, requestID, transport))
-                return transport
-            }
-        } else {
-            liveTransport = nil
-        }
-        return RecordingController(
-            recoveryDirectory: recoveryDirectory,
-            recorderFactory: { [self] in
-                let url = directory.appendingPathComponent("live-\(UUID().uuidString).m4a")
-                let recorder = try LiveTestRecorder(url: url, settings: [
-                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
-                ])
-                try Self.audioBytes.write(to: url)
-                recorders.append(recorder)
-                return (recorder, url)
-            },
-            permissionRequest: { true },
-            clipExporter: { [self] _, outputURL, start, duration in
-                exportOutputURL = outputURL
-                exportRanges.append((start, duration))
-                try await withCheckedThrowingContinuation { exportContinuation = $0 }
-            },
-            audioSessionActivation: {},
-            transcriptionRequest: { [self] _, _, _, id, _ in
-                uploads.append(id)
-                return try await withCheckedThrowingContinuation { pendingUploads.append((id, $0)) }
-            },
-            liveTransport: liveTransport,
-            liveAudioSource: { [self] in
-                let audio = FakeLiveAudio()
-                audio.heardSignal = heardSignal
-                audio.startError = audioStartError
-                audio.framesOnStop = framesOnStop
-                audioSources.append(audio)
-                return audio
-            },
-            liveModel: { [self] userID in
-                liveModelRequests.append(userID)
-                return liveModelName
-            }
-        )
-    }
-
-    func respond(to id: UUID, with result: Result<TranscriptionResponse, Error>) {
-        guard let index = pendingUploads.firstIndex(where: { $0.id == id }) else { return }
-        pendingUploads.remove(at: index).continuation.resume(with: result)
-    }
-
-    func finishExport() throws {
-        try Self.audioBytes.write(to: #require(exportOutputURL))
-        exportContinuation?.resume()
-        exportContinuation = nil
-    }
-
-    func cleanUp() {
-        exportContinuation?.resume(throwing: CancellationError())
-        exportContinuation = nil
-        pendingUploads.forEach { $0.continuation.resume(throwing: CancellationError()) }
-        pendingUploads = []
-        transports.forEach { $0.transport.close() }
-        try? FileManager.default.removeItem(at: directory)
-    }
-}
-
-@MainActor
-private struct LiveTestAccountBackend: AccountBackend {
-    func signInWithApple(identityToken: String, authorizationCode: String?, email: String?, fullName: String?) async throws -> AuthResponse {
-        throw BackendClientError.invalidResponse
-    }
-    func me(token: String) async throws -> MeResponse { throw BackendClientError.invalidResponse }
-    func deleteAccount(token: String) async throws { throw BackendClientError.invalidResponse }
-}
-
-// No recording method calls AVFoundation: the controller runs its real
-// lifecycle without microphone permission, capture, or networking.
-private final class LiveTestRecorder: AVAudioRecorder, @unchecked Sendable {
-    var capturedTime: TimeInterval = 0
-    var capturing = false
-    override var currentTime: TimeInterval { capturedTime }
-    override var isRecording: Bool { capturing }
-    override func record() -> Bool {
-        capturing = true
-        return true
-    }
-    override func record(forDuration duration: TimeInterval) -> Bool { record() }
-    override func pause() { capturing = false }
-    override func stop() { capturing = false }
-    override func updateMeters() {}
-    override func averagePower(forChannel channelNumber: Int) -> Float { -160 }
-}
-
-/// Replies for uploads, by request key.
-private final class LiveUploadStub: @unchecked Sendable {
-    static let shared = LiveUploadStub()
-
-    struct Reply {
-        let status: Int
-        let retryAfter: String?
-        let body: Data
-    }
-
-    private let lock = NSLock()
-    private var replies: [String: [Reply]] = [:]
-    private var received: [String: [Date]] = [:]
-
-    func stub(_ id: UUID, _ replies: [Reply]) {
-        lock.withLock { self.replies[id.uuidString] = replies }
-    }
-
-    func requests(for id: UUID) -> [Date] {
-        lock.withLock { received[id.uuidString] ?? [] }
-    }
-
-    func clear(_ id: UUID) {
-        lock.withLock {
-            replies[id.uuidString] = nil
-            received[id.uuidString] = nil
-        }
-    }
-
-    /// The last reply repeats.
-    fileprivate func next(for key: String?) -> Reply? {
-        guard let key else { return nil }
-        return lock.withLock {
-            received[key, default: []].append(Date())
-            guard let reply = replies[key]?.first else { return nil }
-            if (replies[key]?.count ?? 0) > 1 { replies[key]?.removeFirst() }
-            return reply
-        }
-    }
-}
-
-private final class LiveUploadURLProtocol: URLProtocol {
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        guard let client else { return }
-        let stubbed = LiveUploadStub.shared.next(for: request.value(forHTTPHeaderField: "Idempotency-Key"))
-        var headers = ["Content-Type": "application/json"]
-        if let retryAfter = stubbed?.retryAfter { headers["Retry-After"] = retryAfter }
-        guard let url = request.url, let reply = stubbed,
-              let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers) else {
-            client.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
-            return
-        }
-        client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client.urlProtocol(self, didLoad: reply.body)
-        client.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
 }

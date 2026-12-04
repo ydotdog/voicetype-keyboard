@@ -64,15 +64,14 @@ final class AccountStore: ObservableObject {
         if token.isEmpty {
             retainTranscriptsForAuthenticationExpiry()
             SharedTranscriptStore.clear()
-            PartialTranscriptStore.clear()
         } else if !userID.isEmpty {
             restoreRetainedTranscripts(for: userID)
         }
         shareSessionWithKeyboard()
     }
 
-    /// The keyboard transcribes by itself when the app isn't holding the
-    /// microphone for it, so it needs the session and dictation settings.
+    /// The keyboard records and transcribes by itself, so it needs the
+    /// session and dictation settings.
     private func shareSessionWithKeyboard() {
         guard isSignedIn, !isPreviewMode, !userID.isEmpty else {
             KeyboardCredentialStore.clear()
@@ -182,8 +181,6 @@ final class AccountStore: ObservableObject {
         sessionID = UUID()
         if userID != auth.user.id {
             SharedTranscriptStore.clear()
-            KeyboardAutoInsertStore.clear()
-            PartialTranscriptStore.clear()
         }
         token = auth.token
         userID = auth.user.id
@@ -256,8 +253,6 @@ final class AccountStore: ObservableObject {
         balanceUSDMicros = 0
         SharedAccountStore.balanceText = ""
         SharedTranscriptStore.clear()
-        KeyboardAutoInsertStore.clear()
-        PartialTranscriptStore.clear()
         KeychainStore.delete(service: keychainService, account: tokenAccount)
         UserDefaults.standard.removeObject(forKey: userIDKey)
         UserDefaults.standard.removeObject(forKey: emailKey)

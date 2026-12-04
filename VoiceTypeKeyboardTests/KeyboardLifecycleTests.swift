@@ -27,8 +27,8 @@ struct KeyboardLifecycleTests {
         }
     }
 
-    @Test func keyboardLayoutKeepsTextControlsUsableAtCompactAndWideWidths() throws {
-        try withCleanStores {
+    @Test func keyboardLayoutKeepsTextControlsUsableAtCompactAndWideWidths() async throws {
+        try await withCleanStores {
             // Still images must capture the final measured state, not the first
             // frame of a UIKit transition whose bars are entering the hierarchy.
             let animationsWereEnabled = UIView.areAnimationsEnabled
@@ -44,33 +44,37 @@ struct KeyboardLifecycleTests {
             for width in [320, 390, 466, 669, 768, 951] {
                 for (styleName, style) in [("light", UIUserInterfaceStyle.light), ("dark", .dark)] {
                     var transcribingHeight: CGFloat = 0
-                    for (stateName, mode) in [("off", RecordingBridgeMode.standard), ("ready", .keyboardReady), ("recording", .keyboardRecording), ("transcribing", .transcribing), ("streaming", .transcribing), ("access", .keyboardReady)] {
-                        setBridge(mode)
-                        if stateName == "streaming" {
-                            PartialTranscriptStore.publish("Let's move the design review to Thursday afternoon so everyone can join",
-                                                           sessionID: "keyboard-lifecycle-test")
-                        } else {
-                            PartialTranscriptStore.clear()
-                        }
+                    for stateName in ["off", "ready", "recording", "transcribing", "streaming", "access"] {
                         let controller = FixtureKeyboardController()
+                        let fixture = controller.fixture
                         controller.fullAccess = stateName != "access"
+                        if stateName == "off" { fixture.credential = nil }
+                        fixture.holdsResponse = true
+                        fixture.partials = stateName == "streaming" ? ["Let's"] : []
+                        defer { fixture.holdsResponse = false }
                         controller.pasteboard = pasteboard
                         controller.proxy.testDocumentIdentifier = UUID()
                         controller.proxy.testKeyboardAppearance = style == .dark ? .dark : .light
-                        try withVisibleController(controller) {
+                        try await withVisibleController(controller) {
                             if stateName == "access" {
                                 try control("keyboard.primaryAction", in: controller).sendActions(for: .touchUpInside)
                             }
-                            if stateName == "recording" {
-                                // Known synthetic meter samples for visual QA;
-                                // production obtains these from AVAudioRecorder.
-                                let base = Date().addingTimeInterval(-0.2)
-                                for (index, level) in [0.18, 0.28, 0.45, 0.78, 0.94, 0.68, 0.52, 0.84, 0.70, 0.76].enumerated() {
-                                    setBridge(.keyboardRecording, audioLevel: level,
-                                              peak: min(1, level + 0.1),
-                                              updatedAt: base.addingTimeInterval(Double(index) * 0.018))
-                                    controller.textDidChange(nil)
-                                }
+                            if ["recording", "transcribing", "streaming"].contains(stateName) {
+                                try startClip(controller)
+                                // Synthetic speech for visual QA; production
+                                // measures the microphone.
+                                for _ in 0..<10 { hear(controller) }
+                            }
+                            if ["transcribing", "streaming"].contains(stateName) {
+                                tap(try control("keyboard.primaryAction", in: controller))
+                            }
+                            if stateName == "streaming" {
+                                // Heard text is typed into the field. It shows
+                                // above the keys only once the user has edited
+                                // what was typed.
+                                try await waitUntil { controller.proxy.documentText == "Let's" }
+                                controller.proxy.documentText = "Let's not"
+                                fixture.sendPartial?("Let's move the design review to Thursday afternoon so everyone can join")
                             }
                             let fittingSize = controller.view.systemLayoutSizeFitting(
                                 CGSize(width: CGFloat(width), height: 0),
@@ -175,7 +179,6 @@ struct KeyboardLifecycleTests {
 
     @Test func teardownDuringLiveRecordingInvalidatesDisplayLinkAndTimer() async throws {
         try await withCleanStores {
-            setBridge(.keyboardRecording, audioLevel: 0.6)
             weak var releasedController: FixtureKeyboardController?
             weak var releasedDisplayLink: CADisplayLink?
             let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
@@ -197,6 +200,8 @@ struct KeyboardLifecycleTests {
                 controller.view.frame = host.view.bounds
                 controller.didMove(toParent: host)
                 setVisible(true, controller: controller)
+                try startClip(controller)
+                hear(controller)
                 let link = try #require(controller.waveformDisplayLink)
                 releasedDisplayLink = link
                 let activeTimer = try #require(controller.refreshTimer)
@@ -204,6 +209,7 @@ struct KeyboardLifecycleTests {
                 controller.willMove(toParent: nil)
                 controller.view.removeFromSuperview()
                 controller.removeFromParent()
+                controller.fixture.cleanUp()
                 return activeTimer
             }
             defer { timer.invalidate() }
@@ -219,10 +225,12 @@ struct KeyboardLifecycleTests {
 
     @Test func waveformRespondsToMeasuredSoundAndSilenceWithoutReplayingSamples() throws {
         try withCleanStores {
-            setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
             controller.isReduceMotionEnabledOverride = false
             controller.proxy.testDocumentIdentifier = UUID()
+            // Keeps the clip in "Transcribing" once it is stopped.
+            controller.fixture.holdsResponse = true
+            defer { controller.fixture.holdsResponse = false }
             try withVisibleController(controller) {
                 #expect(controller.refreshTimer?.timeInterval == 0.25)
                 #expect(controller.waveformDisplayLink == nil)
@@ -230,8 +238,8 @@ struct KeyboardLifecycleTests {
                 let minHeight = KeyboardAudioWaveformView.minimumBarHeight
                 let centerIndex = KeyboardAudioWaveformView.barCount / 2
 
-                setBridge(.keyboardRecording, audioLevel: 0.25, peak: 0.35)
-                controller.textDidChange(nil)
+                try startClip(controller)
+                hear(controller, amplitude: 0.008)
                 controller.view.layoutIfNeeded()
                 let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
                 let quiet = wave.renderedBarHeights
@@ -244,10 +252,8 @@ struct KeyboardLifecycleTests {
                 for _ in 0..<3 { controller.textDidChange(nil) }
                 #expect(wave.renderedBarHeights == quiet)
 
-                // Louder speech with a sharp peak rises rapidly across the sculpted bell.
-                let now = Date()
-                setBridge(.keyboardRecording, audioLevel: 0.9, peak: 1.0, updatedAt: now.addingTimeInterval(-0.08))
-                controller.textDidChange(nil)
+                // Louder speech rises rapidly across the sculpted bell.
+                hear(controller, seconds: 0.2)
                 for _ in 0..<3 { controller.advanceWaveformFrame(dt: 1.0 / 60.0) }
                 let loud = wave.renderedBarHeights
                 #expect(loud[centerIndex] > quiet[centerIndex])
@@ -257,15 +263,13 @@ struct KeyboardLifecycleTests {
                 #expect(action === (try control("keyboard.primaryAction", in: controller)))
 
                 // Silence glides smoothly down and settles cleanly to motionless resting dots.
-                let silenceBase = Date().addingTimeInterval(-0.06)
-                setBridge(.keyboardRecording, audioLevel: 0, peak: 0, updatedAt: silenceBase)
-                controller.textDidChange(nil)
+                // The refresh reads the level: frames read it at most every 8 ms.
+                hear(controller, seconds: 0.02, amplitude: 0)
                 controller.advanceWaveformFrame(dt: 1.0 / 60.0)
                 let midRelease = wave.renderedBarHeights[centerIndex]
                 #expect(midRelease < loud[centerIndex] && midRelease > minHeight)
-                for frame in 1...55 {
-                    setBridge(.keyboardRecording, audioLevel: 0, peak: 0,
-                              updatedAt: silenceBase.addingTimeInterval(Double(frame) * 0.001))
+                for _ in 1...55 {
+                    hear(controller, seconds: 0.02, amplitude: 0)
                     controller.advanceWaveformFrame(dt: 1.0 / 60.0)
                 }
                 let settled = wave.renderedBarHeights
@@ -275,12 +279,11 @@ struct KeyboardLifecycleTests {
                 #expect(wave.renderedBarHeights == settled)
 
                 // Tapping the waveform pill stops recording and tears down the display link immediately.
-                setBridge(.keyboardRecording, audioLevel: 1, peak: 1, updatedAt: Date())
-                controller.textDidChange(nil)
+                hear(controller, seconds: 0.2)
                 controller.advanceWaveformFrame(dt: 1.0 / 60.0)
                 #expect(wave.renderedBarHeights[centerIndex] > minHeight)
-                action.sendActions(for: .touchUpInside)
-                #expect(RecordingBridgeStore.latestCommand?.action == .stopClip)
+                tap(action)
+                #expect(controller.fixture.capture.stopCount == 1)
                 #expect(action.accessibilityLabel == "Transcribing")
                 #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
                 #expect(controller.waveformDisplayLink == nil)
@@ -291,26 +294,26 @@ struct KeyboardLifecycleTests {
 
     @Test func waveformClearsWhenSamplesStallAccessIsRevokedOrKeyboardLeaves() throws {
         try withCleanStores {
-            setBridge(.keyboardRecording, audioLevel: 1, peak: 1)
             let controller = FixtureKeyboardController()
             controller.isReduceMotionEnabledOverride = false
             controller.proxy.testDocumentIdentifier = UUID()
             let minHeight = KeyboardAudioWaveformView.minimumBarHeight
             let centerIndex = KeyboardAudioWaveformView.barCount / 2
             try withVisibleController(controller) {
+                try startClip(controller)
+                hear(controller)
                 controller.view.layoutIfNeeded()
                 let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
                 #expect(wave.renderedBarHeights[centerIndex] > minHeight)
                 #expect(controller.waveformDisplayLink != nil)
 
-                // Stalled producer resets immediately.
-                setBridge(.keyboardRecording, audioLevel: 1, peak: 1, updatedAt: Date().addingTimeInterval(-1))
+                // A microphone that stops delivering sound resets the bars.
+                Thread.sleep(forTimeInterval: RecordingAudioLevelStore.freshnessWindow.upperBound + 0.1)
                 controller.textDidChange(nil)
                 #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
 
                 // Fresh sample resumes.
-                setBridge(.keyboardRecording, audioLevel: 1, peak: 1)
-                controller.textDidChange(nil)
+                hear(controller)
                 #expect(wave.renderedBarHeights[centerIndex] > minHeight)
 
                 // Revoking Full Access resets immediately and stops the display link.
@@ -322,7 +325,7 @@ struct KeyboardLifecycleTests {
 
                 // Restoring Full Access resumes live waveform.
                 controller.fullAccess = true
-                controller.textDidChange(nil)
+                hear(controller)
                 controller.view.layoutIfNeeded()
                 #expect(wave.renderedBarHeights[centerIndex] > minHeight)
                 #expect(controller.waveformDisplayLink != nil)
@@ -338,13 +341,14 @@ struct KeyboardLifecycleTests {
 
     @Test func waveformRespectsReduceMotionWithoutRunningDisplayLink() throws {
         try withCleanStores {
-            setBridge(.keyboardRecording, audioLevel: 0.7, peak: 0.9)
             let controller = FixtureKeyboardController()
             controller.isReduceMotionEnabledOverride = true
             controller.proxy.testDocumentIdentifier = UUID()
             let minHeight = KeyboardAudioWaveformView.minimumBarHeight
             let centerIndex = KeyboardAudioWaveformView.barCount / 2
             try withVisibleController(controller) {
+                try startClip(controller)
+                hear(controller)
                 let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
                 #expect(controller.waveformDisplayLink == nil)
                 #expect(controller.refreshTimer?.timeInterval == 0.12)
@@ -352,8 +356,7 @@ struct KeyboardLifecycleTests {
                 #expect(active[centerIndex] > active[0])
                 #expect(active[0] > minHeight)
 
-                setBridge(.keyboardRecording, audioLevel: 0, peak: 0, updatedAt: Date().addingTimeInterval(0.05))
-                controller.textDidChange(nil)
+                hear(controller, amplitude: 0)
                 #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
             }
         }
@@ -371,7 +374,6 @@ struct KeyboardLifecycleTests {
 
     @Test func nilIdentityDuringLoadAppearanceAndTextChangesCannotInsertOrRecord() throws {
         try withCleanStores {
-            setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
             controller.loadViewIfNeeded()
             #expect(controller.isViewLoaded)
@@ -379,185 +381,35 @@ struct KeyboardLifecycleTests {
                 controller.textDidChange(nil)
                 let action = try control("keyboard.primaryAction", in: controller)
                 #expect(!action.isEnabled)
-                action.sendActions(for: .touchUpInside)
+                tap(action)
                 try control("keyboard.return", in: controller).sendActions(for: .touchUpInside)
                 try control("keyboard.delete", in: controller).sendActions(for: .touchUpInside)
-                #expect(RecordingBridgeStore.latestCommand == nil)
+                #expect(controller.fixture.capture.startCount == 0)
                 #expect(controller.proxy.insertedTexts.isEmpty)
                 #expect(controller.proxy.deleteCount == 0)
             }
         }
     }
 
-    @Test func recordingInAVisibleDocumentInsertsExactlyOnce() throws {
+    @Test func aTranscriptFinishedInTheAppIsNeverTypedByTheKeyboard() throws {
         try withCleanStores {
-            setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
-                try startAndStopClip(controller)
-                let snapshot = completeTranscript()
+                // A clip retried from History belongs in History, not in
+                // whatever field the keyboard is typing into now.
+                let retried = TranscriptSnapshot(id: UUID().uuidString, text: "Older recovered clip", createdAt: Date(), chargeText: nil)
+                SharedTranscriptStore.appendHistory(retried)
+                SharedTranscriptStore.latest = retried
                 controller.textDidChange(nil)
                 controller.textDidChange(nil)
-                #expect(controller.proxy.insertedTexts == [snapshot.text])
-                #expect(!KeyboardAutoInsertStore.shouldInsert(snapshot))
-            }
-        }
-    }
-
-    @Test func transcribingPreviewsHeardTextButInsertsOnlyTheFinalTranscript() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                let preview = try #require(descendant("keyboard.partialTranscript", in: controller.view) as? UILabel)
-                #expect(preview.isHidden)
-                try startAndStopClip(controller)
-                PartialTranscriptStore.publish("Text from another keyboard", sessionID: "another-keyboard-session")
-                controller.textDidChange(nil)
-                #expect(preview.isHidden)
-
-                PartialTranscriptStore.publish("Keyboard regres", sessionID: "keyboard-lifecycle-test")
-                controller.textDidChange(nil)
-                #expect(!preview.isHidden)
-                #expect(preview.text == "Keyboard regres")
-                #expect(preview.accessibilityValue == "Keyboard regres")
-                PartialTranscriptStore.publish("Keyboard regression trans", sessionID: "keyboard-lifecycle-test")
-                controller.textDidChange(nil)
-                #expect(preview.text == "Keyboard regression trans")
-                #expect(controller.proxy.insertedTexts.isEmpty)
-
-                // The app clears the heard text before it publishes the transcript.
-                PartialTranscriptStore.clear()
-                let snapshot = completeTranscript()
-                controller.textDidChange(nil)
-                controller.textDidChange(nil)
-                #expect(preview.isHidden)
-                #expect(controller.proxy.insertedTexts == [snapshot.text])
-            }
-        }
-    }
-
-    @Test func heardTextShowsOnlyWhileAClipIsRecordedOrTranscribedWithFullAccess() throws {
-        try withCleanStores {
-            setBridge(.transcribing)
-            PartialTranscriptStore.publish("Heard so far", sessionID: "keyboard-lifecycle-test")
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                let preview = try #require(descendant("keyboard.partialTranscript", in: controller.view) as? UILabel)
-                #expect(!preview.isHidden)
-                controller.fullAccess = false
-                controller.textDidChange(nil)
-                #expect(preview.isHidden)
-                controller.fullAccess = true
-                controller.textDidChange(nil)
-                #expect(!preview.isHidden)
-                // Text the app never cleared, as after a crash, stays out of a ready keyboard.
-                setBridge(.keyboardReady)
-                controller.textDidChange(nil)
-                #expect(preview.isHidden)
                 #expect(controller.proxy.insertedTexts.isEmpty)
             }
         }
     }
 
-    @Test func liveRecordingPreviewsHeardTextBeforeTheClipStops() throws {
+    @Test func anAppearanceCallbackWithoutAWindowCannotStartRecording() throws {
         try withCleanStores {
-            setBridge(.keyboardRecording)
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                let preview = try #require(descendant("keyboard.partialTranscript", in: controller.view) as? UILabel)
-                // A clip that is uploaded when it stops has no text yet.
-                #expect(preview.isHidden)
-                PartialTranscriptStore.publish("Heard while speaking", sessionID: "keyboard-lifecycle-test")
-                controller.textDidChange(nil)
-                #expect(!preview.isHidden)
-                #expect(preview.text == "Heard while speaking")
-                setBridge(.transcribing)
-                controller.textDidChange(nil)
-                #expect(preview.text == "Heard while speaking")
-                #expect(controller.proxy.insertedTexts.isEmpty)
-            }
-        }
-    }
-
-    @Test func recoveredHistoryCannotEnterANewlyArmedKeyboardRecording() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                let action = try control("keyboard.primaryAction", in: controller)
-                action.sendActions(for: .touchUpInside)
-                // A retry can finish after the keyboard arms but before the
-                // containing app receives its start command.
-                let recovered = TranscriptSnapshot(id: UUID().uuidString, text: "Older recovered clip", createdAt: Date(), chargeText: nil)
-                SharedTranscriptStore.appendHistory(recovered)
-                controller.textDidChange(nil)
-                #expect(controller.proxy.insertedTexts.isEmpty)
-                #expect(SharedTranscriptStore.latest.id.isEmpty)
-                #expect(SharedTranscriptStore.history.map(\.id) == [recovered.id])
-                setBridge(.keyboardRecording)
-                controller.textDidChange(nil)
-                action.sendActions(for: .touchUpInside)
-                let current = completeTranscript()
-                controller.textDidChange(nil)
-                #expect(controller.proxy.insertedTexts == [current.text])
-                #expect(SharedTranscriptStore.history.map(\.id) == [current.id, recovered.id])
-            }
-        }
-    }
-
-    @Test func disposableMeterRejectsOtherSessionsAndExpiredSamples() {
-        withCleanStores {
-            let now = Date()
-            RecordingAudioLevelStore.publish(sessionID: "current", level: 1.5, peak: 2.0, at: now)
-            let clamped = RecordingAudioLevelStore.latest(for: "current", at: now)
-            #expect(clamped?.level == 1)
-            #expect(clamped?.peak == 1)
-            RecordingAudioLevelStore.publish(sessionID: "current", level: 0.4, peak: 0.85, at: now)
-            let active = RecordingAudioLevelStore.latest(for: "current", at: now)
-            #expect(active?.level == 0.4)
-            #expect(active?.peak == 0.85)
-            #expect(RecordingAudioLevelStore.latest(for: "previous", at: now) == nil)
-            #expect(RecordingAudioLevelStore.latest(for: "current", at: now.addingTimeInterval(0.4)) == nil)
-            #expect(RecordingAudioLevelStore.latest(for: "current", at: now.addingTimeInterval(-0.2)) == nil)
-            RecordingAudioLevelStore.publish(sessionID: "current", level: .nan, peak: .infinity, at: now)
-            let sanitized = RecordingAudioLevelStore.latest(for: "current", at: now)
-            #expect(sanitized?.level == 0)
-            #expect(sanitized?.peak == 0)
-            RecordingAudioLevelStore.clear()
-            #expect(RecordingAudioLevelStore.latest(for: "current", at: now) == nil)
-        }
-    }
-
-    @Test func audioLevelMeterGatesRoomNoiseAndRespondsToTransientPeaks() {
-        // Quiet room ambient noise stays cleanly at zero.
-        #expect(RecordingAudioLevelMeter.measure(averagePower: -160, peakPower: -160) == .zero)
-        #expect(RecordingAudioLevelMeter.measure(averagePower: -52, peakPower: -45) == .zero)
-        #expect(RecordingAudioLevelMeter.measure(averagePower: .nan, peakPower: -10) == .zero)
-
-        // Speech levels increase monotonically and hit full range on loud speech.
-        let soft = RecordingAudioLevelMeter.measure(averagePower: -34, peakPower: -24)
-        let normal = RecordingAudioLevelMeter.measure(averagePower: -24, peakPower: -14)
-        let loud = RecordingAudioLevelMeter.measure(averagePower: -8, peakPower: -4)
-        #expect(soft.level > 0.2 && soft.level < normal.level)
-        #expect(normal.level > 0.5 && normal.level < loud.level)
-        #expect(loud.level == 1 && loud.peak == 1)
-
-        // A sharp syllable onset (high peak while average lags behind) lifts immediately.
-        let steadyQuiet = RecordingAudioLevelMeter.measure(averagePower: -42, peakPower: -42)
-        let onsetTransient = RecordingAudioLevelMeter.measure(averagePower: -42, peakPower: -14)
-        #expect(onsetTransient.level > steadyQuiet.level + 0.3)
-        #expect(onsetTransient.peak > onsetTransient.level)
-    }
-
-    @Test func anAppearanceCallbackWithoutAWindowCannotArmRecording() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
             controller.proxy.testDocumentIdentifier = UUID()
             controller.loadViewIfNeeded()
@@ -566,23 +418,20 @@ struct KeyboardLifecycleTests {
             let action = try control("keyboard.primaryAction", in: controller)
             #expect(controller.view.window == nil)
             #expect(!action.isEnabled)
-            action.sendActions(for: .touchUpInside)
-            #expect(RecordingBridgeStore.latestCommand == nil)
+            tap(action)
+            #expect(controller.fixture.capture.startCount == 0)
         }
     }
 
-    @Test func revokingFullAccessDisarmsThePendingTranscript() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
+    @Test func revokingFullAccessBeforeTheResultKeepsTheTextOutOfTheField() async throws {
+        try await withCleanStores {
             let controller = FixtureKeyboardController()
             controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                try startAndStopClip(controller)
+            try await withVisibleController(controller) {
+                try recordAndStopClip(controller)
                 controller.fullAccess = false
-                let snapshot = completeTranscript()
-                controller.textDidChange(nil)
+                try await finishTranscribing(controller)
                 #expect(controller.proxy.insertedTexts.isEmpty)
-                #expect(!KeyboardAutoInsertStore.shouldInsert(snapshot))
                 controller.fullAccess = true
                 controller.textDidChange(nil)
                 #expect(controller.proxy.insertedTexts.isEmpty)
@@ -590,50 +439,31 @@ struct KeyboardLifecycleTests {
         }
     }
 
-    @Test func missingIdentityAfterStopDisarmsInsertionEvenWhenTheSameFieldReturns() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
+    @Test func missingIdentityAfterStopKeepsTheTextOutEvenWhenTheSameFieldReturns() async throws {
+        try await withCleanStores {
             let controller = FixtureKeyboardController()
             let identifier = UUID()
             controller.proxy.testDocumentIdentifier = identifier
-            try withVisibleController(controller) {
-                try startAndStopClip(controller)
+            try await withVisibleController(controller) {
+                try recordAndStopClip(controller)
                 controller.proxy.testDocumentIdentifier = nil
-                let snapshot = completeTranscript()
                 controller.textDidChange(nil)
-                #expect(controller.proxy.insertedTexts.isEmpty)
-                #expect(!KeyboardAutoInsertStore.shouldInsert(snapshot))
                 controller.proxy.testDocumentIdentifier = identifier
+                try await finishTranscribing(controller)
                 controller.textDidChange(nil)
                 #expect(controller.proxy.insertedTexts.isEmpty)
             }
         }
     }
 
-    @Test func switchingDocumentsNeverInsertsThePreviousFieldsTranscript() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
+    @Test func disappearingBeforeTheResultPreventsInsertionAndKeyActions() async throws {
+        try await withCleanStores {
             let controller = FixtureKeyboardController()
             controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                try startAndStopClip(controller)
-                controller.proxy.testDocumentIdentifier = UUID()
-                _ = completeTranscript()
-                controller.textDidChange(nil)
-                #expect(controller.proxy.insertedTexts.isEmpty)
-            }
-        }
-    }
-
-    @Test func disappearingBeforeTheResultPreventsInsertionAndKeyActions() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                try startAndStopClip(controller)
+            try await withVisibleController(controller) {
+                try recordAndStopClip(controller)
                 setVisible(false, controller: controller)
-                _ = completeTranscript()
+                try await finishTranscribing(controller)
                 controller.textDidChange(nil)
                 try control("keyboard.return", in: controller).sendActions(for: .touchUpInside)
                 try control("keyboard.delete", in: controller).sendActions(for: .touchUpInside)
@@ -648,7 +478,6 @@ struct KeyboardLifecycleTests {
 
     @Test func withoutFullAccessBasicKeysWorkAndMicrophoneShowsManualInstructions() throws {
         try withCleanStores {
-            setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
             controller.fullAccess = false
             controller.proxy.testDocumentIdentifier = UUID()
@@ -656,9 +485,9 @@ struct KeyboardLifecycleTests {
                 let action = try control("keyboard.primaryAction", in: controller)
                 #expect(action.isEnabled)
                 #expect(action.accessibilityLabel == "Show Full Access instructions")
-                action.sendActions(for: .touchUpInside)
+                tap(action)
                 #expect(action.accessibilityHint?.contains("Settings → General → Keyboard") == true)
-                #expect(RecordingBridgeStore.latestCommand == nil)
+                #expect(controller.fixture.capture.startCount == 0)
                 try control("keyboard.return", in: controller).sendActions(for: .touchUpInside)
                 try control("keyboard.delete", in: controller).sendActions(for: .touchUpInside)
                 #expect(controller.proxy.insertedTexts == ["\n"])
@@ -670,6 +499,8 @@ struct KeyboardLifecycleTests {
     @Test func microphoneOffOffersAnUnobstructedSystemAppLink() throws {
         try withCleanStores {
             let controller = FixtureKeyboardController()
+            // Signed out: only the app can fix that.
+            controller.fixture.credential = nil
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
                 let action = try control("keyboard.primaryAction", in: controller)
@@ -677,67 +508,38 @@ struct KeyboardLifecycleTests {
                 #expect(!action.isEnabled)
                 let link = try #require(descendant("keyboard.openApp", in: controller.view))
                 #expect(!link.isHidden)
-                let activationURL = try #require(controller.keyboardActivationURL)
-                #expect(activationURL.scheme == "voicetype")
-                #expect(activationURL.host == "keyboard")
                 controller.view.layoutIfNeeded()
                 let point = link.convert(CGPoint(x: link.bounds.midX, y: link.bounds.midY), to: controller.view)
                 let hit = try #require(controller.view.hitTest(point, with: nil))
                 #expect(hit === link || hit.isDescendant(of: link))
                 #expect(!hit.isDescendant(of: action))
-                action.sendActions(for: .touchUpInside)
+                tap(action)
                 let notice = try #require(descendant("keyboard.helper", in: controller.view))
                 #expect(notice.isHidden)
-                #expect(RecordingBridgeStore.latestCommand == nil)
-                setBridge(.keyboardReady)
+                #expect(controller.fixture.capture.startCount == 0)
+                controller.fixture.credential = KeyboardCredential(token: "token", userID: "user-1")
                 controller.textDidChange(nil)
                 #expect(link.isHidden)
                 #expect(!action.isHidden && action.isEnabled)
-                #expect(controller.keyboardActivationURL == nil)
-                #expect(!KeyboardMicActivationStore.shared.consume(activationURL))
             }
         }
     }
 
-    @Test func appLaunchDisappearancePreservesTheLinkUntilItIsConsumed() throws {
+    @Test func theLinkToTheAppNeedsFullAccess() throws {
         try withCleanStores {
             let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            controller.loadViewIfNeeded()
-            #expect(controller.keyboardActivationURL == nil)
-            try withVisibleController(controller) {
-                let url = try #require(controller.keyboardActivationURL)
-                setVisible(false, controller: controller)
-                // A normal Link launch hides the keyboard before onOpenURL may
-                // reach the containing app. The request must survive that gap.
-                #expect(KeyboardMicActivationStore.shared.consume(url))
-                #expect(!KeyboardMicActivationStore.shared.consume(url))
-                setVisible(true, controller: controller)
-                let replacement = try #require(controller.keyboardActivationURL)
-                #expect(replacement != url)
-                #expect(KeyboardMicActivationStore.shared.consume(replacement))
-            }
-        }
-    }
-
-    @Test func missingOrRevokedFullAccessCannotIssueAnActivationLink() throws {
-        try withCleanStores {
-            let controller = FixtureKeyboardController()
+            controller.fixture.credential = nil
             controller.fullAccess = false
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
                 let link = try #require(descendant("keyboard.openApp", in: controller.view))
                 #expect(link.isHidden)
-                #expect(controller.keyboardActivationURL == nil)
                 controller.fullAccess = true
                 controller.textDidChange(nil)
-                let url = try #require(controller.keyboardActivationURL)
                 #expect(!link.isHidden)
                 controller.fullAccess = false
                 controller.textDidChange(nil)
                 #expect(link.isHidden)
-                #expect(controller.keyboardActivationURL == nil)
-                #expect(!KeyboardMicActivationStore.shared.consume(url))
             }
         }
     }
@@ -752,7 +554,6 @@ struct KeyboardLifecycleTests {
 
     @Test func pasteKeyInsertsClipboardTextIntoTheActiveField() throws {
         try withCleanStores { try withPrivatePasteboard { pasteboard in
-            setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
             controller.pasteboard = pasteboard
             controller.proxy.testDocumentIdentifier = UUID()
@@ -812,7 +613,6 @@ struct KeyboardLifecycleTests {
 
     @Test func compactKeyboardWithOwnGlobeKeepsEveryTextKeyReachable() throws {
         try withCleanStores {
-            setBridge(.keyboardReady)
             let pasteboard = try privatePasteboard()
             defer { UIPasteboard.remove(withName: pasteboard.name) }
             pasteboard.string = "Copied text"
@@ -834,96 +634,81 @@ struct KeyboardLifecycleTests {
         }
     }
 
-    @Test func failedClipNoticeShowsOnceAcrossRefreshesAndKeyboardInstances() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                try startAndStopClip(controller)
-                let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
+    @Test func aClipThatCouldNotBeTranscribedSaysWhatHappenedToIt() async throws {
+        try await withCleanStores {
+            let failed = FixtureKeyboardController()
+            failed.fixture.result = .failure(BackendClientError.httpError(status: 503, message: "", context: .general))
+            failed.proxy.testDocumentIdentifier = UUID()
+            try await withVisibleController(failed) {
+                let helper = try #require(descendant("keyboard.helper", in: failed.view) as? UILabel)
+                try recordAndStopClip(failed)
                 #expect(helper.isHidden)
-                // The app publishes the notice just before it returns to ready.
-                KeyboardFailureNoticeStore.publish(.savedInHistory)
-                controller.textDidChange(nil)
+                try await finishTranscribing(failed)
                 #expect(helper.text == "Couldn't transcribe — saved in History")
                 #expect(!helper.isHidden)
-                setBridge(.keyboardReady)
-                controller.textDidChange(nil)
-                controller.textDidChange(nil)
+                failed.textDidChange(nil)
+                failed.textDidChange(nil)
                 #expect(helper.text == "Couldn't transcribe — saved in History")
                 #expect(!helper.isHidden)
+                #expect(failed.proxy.insertedTexts.isEmpty)
             }
-            let next = FixtureKeyboardController()
-            next.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(next) {
-                let helper = try #require(descendant("keyboard.helper", in: next.view) as? UILabel)
-                #expect(helper.isHidden)
-            }
-            #expect(KeyboardFailureNoticeStore.claimUnshown() == nil)
-        }
-    }
 
-    @Test func failureNoticeWaitsForTheVisibleKeyboardAndExpires() throws {
-        try withCleanStores {
-            setBridge(.keyboardReady)
-            let controller = FixtureKeyboardController()
-            controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
-                let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
-                setVisible(false, controller: controller)
-                KeyboardFailureNoticeStore.publish(.noSpeech)
-                controller.textDidChange(nil)
-                #expect(helper.isHidden)
-                setVisible(true, controller: controller)
+            let silent = FixtureKeyboardController()
+            silent.fixture.result = .failure(BackendClientError.httpError(status: 422, message: "", context: .general, code: "no_speech"))
+            silent.proxy.testDocumentIdentifier = UUID()
+            try await withVisibleController(silent) {
+                let helper = try #require(descendant("keyboard.helper", in: silent.view) as? UILabel)
+                try recordAndStopClip(silent)
+                try await finishTranscribing(silent)
                 #expect(helper.text == "No speech detected — nothing charged")
                 #expect(!helper.isHidden)
             }
-
-            // A notice from a clip the user left long ago describes nothing
-            // they just did, so a later keyboard drops it.
-            KeyboardFailureNoticeStore.publish(.savedInHistory,
-                                               at: Date().addingTimeInterval(-(KeyboardFailureNoticeStore.lifetime + 1)))
-            let later = FixtureKeyboardController()
-            later.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(later) {
-                let helper = try #require(descendant("keyboard.helper", in: later.view) as? UILabel)
-                #expect(helper.isHidden)
-            }
         }
     }
 
-    @Test func stateChangesClearOnlyTheNoticesTheyOwn() throws {
-        try withCleanStores { try withPrivatePasteboard { pasteboard in
-            setBridge(.keyboardRecording)
+    @Test func stateChangesClearOnlyTheNoticesTheyOwn() async throws {
+        try await withCleanStores {
+            let pasteboard = try privatePasteboard()
+            defer { UIPasteboard.remove(withName: pasteboard.name) }
             let controller = FixtureKeyboardController()
             controller.pasteboard = pasteboard
             controller.proxy.testDocumentIdentifier = UUID()
-            try withVisibleController(controller) {
+            try await withVisibleController(controller) {
                 let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
+                let action = try control("keyboard.primaryAction", in: controller)
+                try startClip(controller)
                 pasteboard.items = []
                 try control("keyboard.paste", in: controller).sendActions(for: .touchUpInside)
                 #expect(helper.text == "The clipboard has no text to paste.")
                 // Refreshes during recording and transcribing, and the return
-                // to ready, all leave a timed notice to its own timer.
-                for mode in [RecordingBridgeMode.keyboardRecording, .transcribing, .keyboardReady] {
-                    setBridge(mode)
-                    controller.textDidChange(nil)
-                    #expect(helper.text == "The clipboard has no text to paste.")
-                    #expect(!helper.isHidden)
-                }
+                // to idle, all leave a timed notice to its own timer.
+                controller.fixture.holdsResponse = true
+                controller.fixture.partials = []
+                hear(controller, seconds: 1)
+                #expect(helper.text == "The clipboard has no text to paste.")
+                // Tapping the mic dismisses the notice, so it is shown again.
+                tap(action)
+                #expect(action.accessibilityLabel == "Transcribing")
+                #expect(helper.isHidden)
+                try control("keyboard.paste", in: controller).sendActions(for: .touchUpInside)
+                controller.textDidChange(nil)
+                #expect(helper.text == "The clipboard has no text to paste.")
+                try await finishTranscribing(controller)
+                controller.textDidChange(nil)
+                #expect(action.accessibilityLabel == "Tap to speak")
+                #expect(helper.text == "The clipboard has no text to paste.")
+                #expect(!helper.isHidden)
 
                 // A status notice still clears once the state it explains changes.
                 controller.fullAccess = false
                 controller.textDidChange(nil)
-                try control("keyboard.primaryAction", in: controller).sendActions(for: .touchUpInside)
+                action.sendActions(for: .touchUpInside)
                 #expect(helper.text == "Settings → General → Keyboard → Keyboards → VoiceType → Allow Full Access.")
                 controller.fullAccess = true
-                setBridge(.keyboardRecording)
                 controller.textDidChange(nil)
                 #expect(helper.isHidden)
             }
-        } }
+        }
     }
 
     /// Reading `UIPasteboard.general` from a test shows the system paste
@@ -944,38 +729,53 @@ struct KeyboardLifecycleTests {
         return view.subviews.lazy.compactMap { descendant(identifier, in: $0) }.first
     }
 
-    private func startAndStopClip(_ controller: FixtureKeyboardController) throws {
+    private func tap(_ control: UIControl) {
+        control.sendActions(for: .touchDown)
+        control.sendActions(for: .touchUpInside)
+    }
+
+    /// Taps the mic. The clip keeps recording until the next tap.
+    private func startClip(_ controller: FixtureKeyboardController) throws {
+        controller.holdToTalkThreshold = 60
         let action = try control("keyboard.primaryAction", in: controller)
         #expect(action.isEnabled)
-        action.sendActions(for: .touchUpInside)
-        #expect(RecordingBridgeStore.latestCommand?.action == .startClip)
-        setBridge(.keyboardRecording)
-        controller.textDidChange(nil)
-        #expect(action.isEnabled)
-        action.sendActions(for: .touchUpInside)
-        #expect(RecordingBridgeStore.latestCommand?.action == .stopClip)
-        setBridge(.transcribing)
+        let starts = controller.fixture.capture.startCount
+        tap(action)
+        #expect(controller.fixture.capture.startCount == starts + 1)
+    }
+
+    /// Sound reaching the microphone, and the keyboard's next refresh.
+    private func hear(_ controller: FixtureKeyboardController, seconds: Double = 0.05, amplitude: Double = 0.5) {
+        controller.fixture.capture.speak(seconds: seconds, amplitude: amplitude)
         controller.textDidChange(nil)
     }
 
-    private func setBridge(_ mode: RecordingBridgeMode, audioLevel: Double = 0, peak: Double? = nil, updatedAt: Date = Date()) {
-        if mode == .keyboardRecording {
-            RecordingAudioLevelStore.publish(sessionID: "keyboard-lifecycle-test", level: audioLevel, peak: peak, at: updatedAt)
-        } else {
-            RecordingAudioLevelStore.clear()
+    /// Leaves the clip in "Transcribing" until `finishTranscribing`.
+    private func recordAndStopClip(_ controller: FixtureKeyboardController) throws {
+        controller.fixture.holdsResponse = true
+        controller.fixture.partials = []
+        try startClip(controller)
+        hear(controller, seconds: 1)
+        let action = try control("keyboard.primaryAction", in: controller)
+        tap(action)
+        #expect(controller.fixture.capture.stopCount == 1)
+        #expect(action.accessibilityLabel == "Transcribing")
+    }
+
+    /// Lets the held request answer, and waits for the keyboard to act on it.
+    private func finishTranscribing(_ controller: FixtureKeyboardController) async throws {
+        let dictation = controller.fixture
+        dictation.holdsResponse = false
+        try await waitUntil { dictation.isSettled }
+        // The keyboard handles the outcome in the same turn the request ends.
+        await Task.yield()
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<400 where !condition() {
+            try await Task.sleep(for: .milliseconds(5))
         }
-        RecordingBridgeStore.state = RecordingBridgeState(
-            sessionID: "keyboard-lifecycle-test", isRecording: mode == .keyboardRecording,
-            startedAt: Date(), updatedAt: updatedAt, durationLimit: .fiveMinutes, mode: mode,
-            audioLevel: audioLevel
-        )
-    }
-
-    private func completeTranscript() -> TranscriptSnapshot {
-        let snapshot = TranscriptSnapshot(id: UUID().uuidString, text: "Keyboard regression transcript", createdAt: Date(), chargeText: nil)
-        SharedTranscriptStore.latest = snapshot
-        setBridge(.keyboardReady)
-        return snapshot
+        try #require(condition(), "Timed out waiting for the keyboard")
     }
 
     private func control(_ identifier: String, in controller: UIViewController) throws -> UIControl {
@@ -1005,8 +805,34 @@ struct KeyboardLifecycleTests {
             controller.removeFromParent()
             window.isHidden = true
             window.rootViewController = nil
+            (controller as? FixtureKeyboardController)?.fixture.cleanUp()
         }
         try body()
+    }
+
+
+    private func withVisibleController(_ controller: KeyboardViewController, body: () async throws -> Void) async rethrows {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
+        let host = KeyboardTestHostController()
+        window.rootViewController = host
+        window.isHidden = false
+        host.addChild(controller)
+        controller.loadViewIfNeeded()
+        host.view.addSubview(controller.view)
+        controller.view.frame = host.view.bounds
+        controller.didMove(toParent: host)
+        setVisible(true, controller: controller)
+        #expect(controller.view.window != nil)
+        defer {
+            setVisible(false, controller: controller)
+            controller.willMove(toParent: nil)
+            controller.view.removeFromSuperview()
+            controller.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+            (controller as? FixtureKeyboardController)?.fixture.cleanUp()
+        }
+        try await body()
     }
 
     private func setVisible(_ visible: Bool, controller: UIViewController) {
@@ -1015,65 +841,46 @@ struct KeyboardLifecycleTests {
     }
 
     private func withCleanStores(body: () throws -> Void) rethrows {
-        RecordingAudioLevelStore.clear()
-        PartialTranscriptStore.clear()
-        defer {
-            RecordingAudioLevelStore.clear()
-            PartialTranscriptStore.clear()
-        }
-        let keys = ["latestTranscript", "transcriptHistory", "recordingBridgeState", "recordingBridgeCommand",
-                    "keyboardAutoInsertBaselineTranscriptID", "keyboardAutoInsertLastInsertedTranscriptID",
-                    "keyboardFailureNotice", "keyboardFailureNoticeShownID"]
-        let defaults = UserDefaults(suiteName: AppConstants.appGroup)!
-        let previous = keys.map { defaults.object(forKey: $0) }
-        for key in keys { defaults.removeObject(forKey: key) }
-        defaults.synchronize()
-        defer {
-            for (key, value) in zip(keys, previous) {
-                if let value { defaults.set(value, forKey: key) }
-                else { defaults.removeObject(forKey: key) }
-            }
-            defaults.synchronize()
-        }
+        let restore = clearStores()
+        defer { restore() }
         try body()
     }
 
     private func withCleanStores(body: () async throws -> Void) async rethrows {
-        RecordingAudioLevelStore.clear()
-        PartialTranscriptStore.clear()
-        defer {
-            RecordingAudioLevelStore.clear()
-            PartialTranscriptStore.clear()
-        }
-        let keys = ["latestTranscript", "transcriptHistory", "recordingBridgeState", "recordingBridgeCommand",
-                    "keyboardAutoInsertBaselineTranscriptID", "keyboardAutoInsertLastInsertedTranscriptID",
-                    "keyboardFailureNotice", "keyboardFailureNoticeShownID"]
+        let restore = clearStores()
+        defer { restore() }
+        try await body()
+    }
+
+    /// Empties the shared transcript stores. The result puts them back.
+    private func clearStores() -> () -> Void {
+        let keys = ["latestTranscript", "transcriptHistory"]
         let defaults = UserDefaults(suiteName: AppConstants.appGroup)!
         let previous = keys.map { defaults.object(forKey: $0) }
         for key in keys { defaults.removeObject(forKey: key) }
         defaults.synchronize()
-        defer {
+        return {
             for (key, value) in zip(keys, previous) {
                 if let value { defaults.set(value, forKey: key) }
                 else { defaults.removeObject(forKey: key) }
             }
             defaults.synchronize()
         }
-        try await body()
     }
 }
 
 @MainActor
 private final class FixtureKeyboardController: KeyboardViewController {
     let proxy = KeyboardTestDocumentProxy()
+    /// Signed in with the microphone allowed, and a test double for the
+    /// microphone. Clear `credential` to see a keyboard that cannot record.
+    let fixture = KeyboardLocalDictationTests.Fixture()
     var fullAccess = true
     var showGlobe = false
     override var textDocumentProxy: any UITextDocumentProxy { proxy }
     override var hasFullAccess: Bool { fullAccess }
     override var needsInputModeSwitchKey: Bool { showGlobe }
-    // These tests cover dictation through the app. Whether this simulator
-    // could record inside the keyboard must not change what they see.
-    override func makeLocalDictationEnvironment() -> KeyboardLocalDictation.Environment { .unavailable }
+    override func makeLocalDictationEnvironment() -> KeyboardLocalDictation.Environment { fixture.environment }
 }
 
 @MainActor

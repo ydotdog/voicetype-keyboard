@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import Foundation
 import os
 
@@ -68,7 +69,7 @@ enum LiveTranscriptionOutcome: Sendable {
     case transcribed(TranscriptionResponse)
     /// An upload would fail the same way, such as for a silent recording.
     case rejected(BackendClientError)
-    /// The app threw the recording away.
+    /// The recording was thrown away.
     case cancelled
     /// Upload the recording with the same request ID. The service then
     /// returns the live transcript if it finished after all, or transcribes
@@ -142,10 +143,10 @@ final class LiveTranscriptionSession {
     /// The languages and words the session was started with. An upload of
     /// the same recording must send the same ones to use its result.
     let context: DictationContext
-    /// Where the microphone delivers audio, from any thread.
+    /// Where captured audio is delivered, from any thread.
     let audio: LiveAudioInput
     /// Whether the service was told the recording ended. It then finishes
-    /// the transcript even if the app goes away.
+    /// the transcript even if the keyboard goes away.
     private(set) var isCommitted = false
     private(set) var outcome: LiveTranscriptionOutcome?
 
@@ -355,6 +356,191 @@ final class LiveTranscriptionSession {
     static func commitMessage(audioSeconds: TimeInterval) -> String {
         let seconds = audioSeconds.isFinite ? min(max(audioSeconds, 0), 600) : 0
         return String(format: #"{"type":"commit","audio_seconds":%.2f}"#, locale: Locale(identifier: "en_US_POSIX"), seconds)
+    }
+}
+
+/// Converts captured audio of any format (or the keyboard's raw mono 16-bit
+/// PCM) to the service's 24 kHz mono PCM and cuts it into 100 ms frames.
+/// Not thread safe.
+final class LivePCMConverter {
+    static let outputFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16, sampleRate: LiveTranscriptionProtocol.sampleRate,
+        channels: 1, interleaved: true
+    )!
+
+    private static let maxPCMChunkSamples = 4_096
+    private static let maxOutputChunkFrames: AVAudioFrameCount = 8_192
+
+    private(set) var heardSignal = false
+    private let inputFormat: AVAudioFormat
+    private let converter: AVAudioConverter
+    private let onFrame: @Sendable (Data) -> Void
+    private var pending: [UInt8] = []
+    private var usedConverter = false
+    private var isFinished = false
+
+    init?(inputFormat: AVAudioFormat, onFrame: @escaping @Sendable (Data) -> Void) {
+        guard inputFormat.sampleRate.isFinite, inputFormat.sampleRate > 0,
+              let converter = AVAudioConverter(from: inputFormat, to: Self.outputFormat) else { return nil }
+        self.inputFormat = inputFormat
+        self.converter = converter
+        self.onFrame = onFrame
+    }
+
+    /// Creates a converter for raw mono 16-bit little-endian PCM samples at
+    /// `sampleRate`, matching what the keyboard's capture delivers.
+    convenience init?(pcm16MonoSampleRate sampleRate: Double, onFrame: @escaping @Sendable (Data) -> Void) {
+        guard sampleRate.isFinite, (8_000...96_000).contains(sampleRate),
+              let format = AVAudioFormat(
+                commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true
+              ) else { return nil }
+        self.init(inputFormat: format, onFrame: onFrame)
+    }
+
+    func push(_ buffer: AVAudioPCMBuffer) {
+        guard !isFinished, buffer.frameLength > 0 else { return }
+        convert(buffer)
+    }
+
+    /// Pushes raw mono 16-bit little-endian PCM samples at the configured sample rate.
+    func push(pcm16Mono samples: Data) {
+        guard !isFinished else { return }
+        let count = samples.count / MemoryLayout<Int16>.size
+        guard count > 0, inputFormat.commonFormat == .pcmFormatInt16, inputFormat.channelCount == 1 else { return }
+        if inputFormat.sampleRate == Self.outputFormat.sampleRate {
+            let byteCount = count * MemoryLayout<Int16>.size
+            samples.withUnsafeBytes { raw in
+                if !heardSignal {
+                    for index in 0..<count where raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self) != 0 {
+                        heardSignal = true
+                        break
+                    }
+                }
+                appendBytes(raw.prefix(byteCount))
+            }
+            return
+        }
+        var sampleOffset = 0
+        while sampleOffset < count {
+            let chunkCount = min(count - sampleOffset, Self.maxPCMChunkSamples)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(chunkCount)),
+                  let channel = buffer.int16ChannelData?[0] else { return }
+            buffer.frameLength = AVAudioFrameCount(chunkCount)
+            samples.withUnsafeBytes { raw in
+                for index in 0..<chunkCount {
+                    let byteOffset = (sampleOffset + index) * MemoryLayout<Int16>.size
+                    channel[index] = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self))
+                }
+            }
+            convert(buffer)
+            sampleOffset += chunkCount
+        }
+    }
+
+    /// Delivers the audio still in the converter, then the last frame.
+    func finish() {
+        guard !isFinished else { return }
+        isFinished = true
+        if usedConverter {
+            convert(nil)
+        }
+        if !pending.isEmpty {
+            onFrame(Data(pending))
+            pending.removeAll()
+        }
+    }
+
+    /// `nil` ends the stream.
+    private func convert(_ buffer: AVAudioPCMBuffer?) {
+        usedConverter = true
+        let input = BufferCursor(buffer)
+        let endsStream = buffer == nil
+        let inputFrames = Double(buffer?.frameLength ?? 0)
+        let desired = AVAudioFrameCount((inputFrames * Self.outputFormat.sampleRate / inputFormat.sampleRate).rounded(.up)) + 1_024
+        let capacity = min(desired, Self.maxOutputChunkFrames)
+        while let output = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity) {
+            let beforeOffset = input.offset
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { packetCount, inputStatus in
+                if let next = input.take(maxFrames: packetCount) {
+                    inputStatus.pointee = .haveData
+                    return next
+                }
+                inputStatus.pointee = endsStream ? .endOfStream : .noDataNow
+                return nil
+            }
+            append(output)
+            let madeProgress = input.offset > beforeOffset || output.frameLength > 0
+            let hasMoreInput = !input.isEmpty
+            let outputFull = status == .haveData && output.frameLength == output.frameCapacity
+            // Keep draining while unread input remains or a full output buffer
+            // may have left converted audio behind.
+            guard status != .error, madeProgress, (hasMoreInput || outputFull) else { return }
+        }
+    }
+
+    private func append(_ output: AVAudioPCMBuffer) {
+        let count = Int(output.frameLength)
+        guard count > 0, let channel = output.int16ChannelData?[0] else { return }
+        let samples = UnsafeBufferPointer(start: channel, count: count)
+        if !heardSignal {
+            heardSignal = samples.contains { $0 != 0 }
+        }
+        // Already little-endian on every iPhone.
+        appendBytes(UnsafeRawBufferPointer(samples))
+    }
+
+    private func appendBytes(_ bytes: some Collection<UInt8>) {
+        pending.append(contentsOf: bytes)
+        let frameBytes = LiveTranscriptionProtocol.frameBytes
+        while pending.count >= frameBytes {
+            onFrame(Data(pending[..<frameBytes]))
+            pending.removeFirst(frameBytes)
+        }
+    }
+}
+
+/// Hands the converter frames from one buffer, respecting `inNumberOfPackets`
+/// so large buffers are never truncated by `AVAudioConverter`.
+private final class BufferCursor: @unchecked Sendable {
+    private let buffer: AVAudioPCMBuffer?
+    private(set) var offset: AVAudioFrameCount = 0
+
+    init(_ buffer: AVAudioPCMBuffer?) {
+        self.buffer = buffer
+    }
+
+    var isEmpty: Bool {
+        guard let buffer else { return true }
+        return offset >= buffer.frameLength
+    }
+
+    func take(maxFrames: AVAudioPacketCount) -> AVAudioPCMBuffer? {
+        guard let buffer, offset < buffer.frameLength else { return nil }
+        let remaining = buffer.frameLength - offset
+        let limit = maxFrames > 0 ? min(remaining, maxFrames) : remaining
+        if offset == 0, limit == buffer.frameLength {
+            offset = buffer.frameLength
+            return buffer
+        }
+        guard let slice = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: limit) else {
+            offset = buffer.frameLength
+            return nil
+        }
+        slice.frameLength = limit
+        let bytesPerFrame = Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
+        let byteOffset = Int(offset) * bytesPerFrame
+        let byteCount = Int(limit) * bytesPerFrame
+        let sourceBuffers = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let destinationBuffers = UnsafeMutableAudioBufferListPointer(slice.mutableAudioBufferList)
+        for index in 0..<min(sourceBuffers.count, destinationBuffers.count) {
+            guard let source = sourceBuffers[index].mData,
+                  let destination = destinationBuffers[index].mData else { continue }
+            destination.copyMemory(from: source.advanced(by: byteOffset), byteCount: byteCount)
+            destinationBuffers[index].mDataByteSize = UInt32(byteCount)
+        }
+        offset += limit
+        return slice
     }
 }
 

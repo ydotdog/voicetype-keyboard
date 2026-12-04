@@ -1,3 +1,5 @@
+> 2026-12-04: the working tree requires iOS 26 and records inside the keyboard only. Background audio, the **Turn on keyboard mic** session, session length and the Live Activity extension were removed. Mentions of them below are history. See [SESSION_LIFECYCLE.md](SESSION_LIFECYCLE.md).
+
 # Deployment Status
 
 ## Current TestFlight — build 27, 2026-09-21

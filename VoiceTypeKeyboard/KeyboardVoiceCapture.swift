@@ -7,8 +7,7 @@ enum KeyboardVoiceCaptureEvent {
     /// Mono 16-bit little-endian samples.
     case samples(Data)
     case stopped
-    /// `unavailable` means the microphone could not be opened here at all, so
-    /// the keyboard should stop offering to record by itself.
+    /// `unavailable` means the microphone could not be opened here at all.
     case failed(unavailable: Bool, message: String)
 }
 
@@ -28,9 +27,8 @@ protocol KeyboardVoiceCapturing: AnyObject {
 /// page can: WebKit captures in its own process under the containing app's
 /// microphone permission, so a tiny page inside the keyboard records and hands
 /// the samples over. This is how other voice keyboards dictate without leaving
-/// the host app. It is not a documented contract, so every failure here falls
-/// back to recording through the app.
-@available(iOS 26.0, *)
+/// the host app. It is not a documented contract, so every failure here is
+/// reported and the next tap starts over.
 @MainActor
 final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDelegate, WKNavigationDelegate {
     var onEvent: ((KeyboardVoiceCaptureEvent) -> Void)?
@@ -295,7 +293,7 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         await ctx.resume();
         if (gen !== id) { release(); return; }
         src = ctx.createMediaStreamSource(s);
-        node = ctx.createScriptProcessor(2048, 1, 1);
+        node = ctx.createScriptProcessor(ctx.sampleRate > 24000 ? 1024 : 512, 1, 1);
         mute = ctx.createGain(); mute.gain.value = 0;
         node.onaudioprocess = function (e) {
           if (gen !== id) return;
@@ -328,6 +326,7 @@ final class KeyboardClipWriter {
     private var file: AVAudioFile?
     private let format: AVAudioFormat
     private var frames: Int64 = 0
+    private var meter = RecordingAudioLevelAutoRange()
 
     init(url: URL, sampleRate: Double) throws {
         guard sampleRate.isFinite, (8_000...96_000).contains(sampleRate) else { throw CocoaError(.fileWriteUnknown) }
@@ -368,9 +367,10 @@ final class KeyboardClipWriter {
         try file.write(from: buffer)
         frames += Int64(count)
         let rms = (squares / Double(count)).squareRoot()
-        return RecordingAudioLevelMeter.measure(
-            averagePower: Float(20 * log10(max(rms, 1e-7))),
-            peakPower: Float(20 * log10(max(peak, 1e-7)))
+        return meter.measure(
+            averageDB: 20 * log10(max(rms, 1e-7)),
+            peakDB: 20 * log10(max(peak, 1e-7)),
+            duration: Double(count) / format.sampleRate
         )
     }
 

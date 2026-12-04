@@ -8,6 +8,8 @@ import XCTest
 /// No authentication, microphone action, or live service is invoked.
 @MainActor
 final class HomeSnapshotTests: XCTestCase {
+    private static let microphoneStates: [MicrophoneAccess] = [.undetermined, .denied, .granted]
+
     func testCaptureHome() async throws {
         let savedBalance = SharedAccountStore.balanceText
         defer { SharedAccountStore.balanceText = savedBalance }
@@ -15,14 +17,14 @@ final class HomeSnapshotTests: XCTestCase {
         account.apply(balance: BalancePayload(balanceUSDMicros: 1_000_000, balanceCreditUnits: 100_000, formatted: "100,000 credits"))
         let recovery = FileManager.default.temporaryDirectory.appendingPathComponent("home-snapshot-recovery-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: recovery) }
-        let recorder = RecordingController(recoveryDirectory: recovery, permissionRequest: { false }, audioSessionActivation: {})
+        let recorder = RecordingController(recoveryDirectory: recovery, permissionRequest: { false })
         let store = StoreKitService()
         for (suffix, width, height, scheme) in [
             ("current", CGFloat(430), CGFloat(880), ColorScheme.light),
             ("narrow", CGFloat(320), CGFloat(700), ColorScheme.light),
             ("dark", CGFloat(430), CGFloat(880), ColorScheme.dark),
         ] {
-            try await capture(HomeScreen(account: account, recorder: recorder), tab: .home, name: "home-\(suffix)", width: width, height: height, scheme: scheme)
+            try await capture(HomeScreen(account: account, recorder: recorder, openSetup: {}), tab: .home, name: "home-\(suffix)", width: width, height: height, scheme: scheme)
             try await capture(CreditScreen(store: store, account: account), tab: .credit, name: "credit-\(suffix)", width: width, height: height, scheme: scheme)
         }
     }
@@ -193,11 +195,9 @@ final class HomeSnapshotTests: XCTestCase {
             ("accessibility", CGFloat(390), CGFloat(1000), ColorScheme.light, DynamicTypeSize.accessibility3),
             ("dark", CGFloat(390), CGFloat(844), ColorScheme.dark, DynamicTypeSize.large),
         ] {
-            for state in HomeMicState.allCases {
-                let content = HomeContent(micState: state, elapsedSeconds: 65,
-                                          durationLimit: .constant(.fiveMinutes),
-                                          isBusy: state == .starting || state == .transcribing,
-                                          hasNegativeBalance: false, errorMessage: nil, toggleMic: {})
+            for state in Self.microphoneStates {
+                let content = HomeContent(microphone: state, hasNegativeBalance: false, errorMessage: nil,
+                                          allowMicrophone: {}, openSetup: {})
                 try await capture(content, tab: .home, name: "mic-\(state)-\(suffix)",
                                   width: width, height: height, scheme: scheme, typeSize: typeSize)
             }
@@ -225,9 +225,9 @@ final class HomeSnapshotTests: XCTestCase {
                                          retiresOn: nil, pricingBasis: "duration", creditUnitsPerMinute: 10_286,
                                          formattedPerMinute: "10,286 credits"),
             ],
-            realtime: RealtimeTranscriptionCatalog(available: true, defaultModel: "live-a", models: [
-                live("live-a", "GPT Realtime Transcribe", timing: "while_speaking"),
-                live("live-b", "GPT-4o Transcribe", timing: "after_pauses"),
+            realtime: RealtimeTranscriptionCatalog(available: true, defaultModel: "gpt-live-transcribe", models: [
+                live("gpt-live-transcribe", "GPT Live Transcribe", timing: "while_speaking"),
+                live("gpt-transcribe", "GPT Transcribe", timing: "after_pauses"),
             ])
         ))
         let userID = "snapshot-home-\(UUID().uuidString)"
@@ -244,9 +244,8 @@ final class HomeSnapshotTests: XCTestCase {
                 ("accessibility", CGFloat(390), CGFloat(1400), ColorScheme.light, DynamicTypeSize.accessibility3),
                 ("dark", CGFloat(390), CGFloat(844), ColorScheme.dark, DynamicTypeSize.large),
             ] {
-                let home = HomeContent(micState: .ready, elapsedSeconds: 65, durationLimit: .constant(.fiveMinutes),
-                                       isBusy: false, hasNegativeBalance: false, errorMessage: nil,
-                                       transcriptionUserID: userID, toggleMic: {})
+                let home = HomeContent(microphone: .granted, hasNegativeBalance: false, errorMessage: nil,
+                                       transcriptionUserID: userID, allowMicrophone: {}, openSetup: {})
                 try await capture(home, tab: .home, name: "home-transcription-\(modeName)-\(suffix)",
                                   width: width, height: height, scheme: scheme, typeSize: typeSize)
             }
@@ -282,9 +281,9 @@ final class HomeSnapshotTests: XCTestCase {
             copy: { _ in }, retry: { _ in }, delete: { _ in }
         )
         for size in Self.duoSizes {
-            for state in [HomeMicState.ready, .recording] {
-                let home = HomeContent(micState: state, elapsedSeconds: 65, durationLimit: .constant(.fiveMinutes),
-                                       isBusy: false, hasNegativeBalance: false, errorMessage: nil, toggleMic: {})
+            for state in Self.microphoneStates {
+                let home = HomeContent(microphone: state, hasNegativeBalance: false, errorMessage: nil,
+                                       allowMicrophone: {}, openSetup: {})
                 try await capture(home, tab: .home, name: "mic-\(state)-\(size.name)",
                                   width: size.width, height: size.height, scheme: .light)
             }
@@ -414,9 +413,9 @@ final class HomeSnapshotTests: XCTestCase {
                               scheme: .light, standalone: standalone, delay: delay, systemSafeAreas: true)
         }
 
-        for state in [HomeMicState.ready, .recording] {
-            let home = HomeContent(micState: state, elapsedSeconds: 65, durationLimit: .constant(.fiveMinutes),
-                                   isBusy: false, hasNegativeBalance: false, errorMessage: nil, toggleMic: {})
+        for state in Self.microphoneStates {
+            let home = HomeContent(microphone: state, hasNegativeBalance: false, errorMessage: nil,
+                                   allowMicrophone: {}, openSetup: {})
             try await page(home, tab: .home, name: "mic-\(state)")
         }
         try await page(CreditScreen(store: store, account: account), tab: .credit, name: "credit")

@@ -10,6 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) UIKeyboardAppearance testKeyboardAppearance;
 @property (nonatomic, readonly) NSArray<NSString *> *insertedTexts;
 @property (nonatomic, readonly) NSUInteger deleteCount;
+/// The field as the host app would show it. Set it to stand in for the user typing.
+@property (nonatomic, copy) NSString *documentText;
 @end
 
 NS_ASSUME_NONNULL_END

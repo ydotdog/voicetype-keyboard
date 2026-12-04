@@ -99,7 +99,7 @@ struct TranscriptionModelCatalog: Codable, Equatable {
 
 /// Models that transcribe audio while it is spoken, over a WebSocket.
 struct RealtimeTranscriptionCatalog: Codable, Equatable {
-    /// False when the owner turned live transcription off; the app uploads.
+    /// False when the owner turned live transcription off; the keyboard uploads.
     let available: Bool
     let defaultModel: String
     let models: [RealtimeTranscriptionModel]
