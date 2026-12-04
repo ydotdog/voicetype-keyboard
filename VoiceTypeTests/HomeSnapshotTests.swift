@@ -204,6 +204,55 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
+    /// Home with the transcription mode and model rows, for an upload mode
+    /// and for Live, which adds a row.
+    func testCaptureHomeTranscriptionChoices() async throws {
+        let catalogKey = "transcriptionModelCatalog.v1"
+        let savedCatalog = UserDefaults.standard.data(forKey: catalogKey)
+        defer { UserDefaults.standard.set(savedCatalog, forKey: catalogKey) }
+        func live(_ id: String, _ name: String, timing: String) -> RealtimeTranscriptionModel {
+            RealtimeTranscriptionModel(id: id, name: name, recommended: timing == "while_speaking", liveOnly: false,
+                                       textTiming: timing, retiresOn: nil, pricingBasis: "provider_realtime_price",
+                                       creditUnitsPerMinute: 29_144, formattedPerMinute: "29,144 credits")
+        }
+        TranscriptionModelCatalogStore.save(TranscriptionModelCatalog(
+            defaultModel: "gpt-4o-mini-transcribe", defaultModelName: "GPT-4o mini Transcribe",
+            models: [
+                TranscriptionModelOption(id: "gpt-4o-mini-transcribe", name: "GPT-4o mini Transcribe", recommended: true, streaming: true,
+                                         retiresOn: nil, pricingBasis: "duration", creditUnitsPerMinute: 5_143,
+                                         formattedPerMinute: "5,143 credits"),
+                TranscriptionModelOption(id: "gpt-4o-transcribe", name: "GPT-4o Transcribe", recommended: false, streaming: true,
+                                         retiresOn: nil, pricingBasis: "duration", creditUnitsPerMinute: 10_286,
+                                         formattedPerMinute: "10,286 credits"),
+            ],
+            realtime: RealtimeTranscriptionCatalog(available: true, defaultModel: "live-a", models: [
+                live("live-a", "GPT Realtime Transcribe", timing: "while_speaking"),
+                live("live-b", "GPT-4o Transcribe", timing: "after_pauses"),
+            ])
+        ))
+        let userID = "snapshot-home-\(UUID().uuidString)"
+        defer { DictationPreferencesStore.clear(userID: userID) }
+        for (modeName, mode) in [("streaming", TranscriptionMode.streaming), ("live", .live)] {
+            var preferences = DictationPreferences()
+            preferences.mode = mode
+            preferences.model = mode == .live ? "gpt-4o-transcribe" : nil
+            DictationPreferencesStore.save(preferences, userID: userID)
+            for (suffix, width, height, scheme, typeSize) in [
+                ("phone", CGFloat(390), CGFloat(844), ColorScheme.light, DynamicTypeSize.large),
+                ("narrow", CGFloat(320), CGFloat(700), ColorScheme.light, DynamicTypeSize.large),
+                ("wide", CGFloat(760), CGFloat(800), ColorScheme.light, DynamicTypeSize.large),
+                ("accessibility", CGFloat(390), CGFloat(1400), ColorScheme.light, DynamicTypeSize.accessibility3),
+                ("dark", CGFloat(390), CGFloat(844), ColorScheme.dark, DynamicTypeSize.large),
+            ] {
+                let home = HomeContent(micState: .ready, elapsedSeconds: 65, durationLimit: .constant(.fiveMinutes),
+                                       isBusy: false, hasNegativeBalance: false, errorMessage: nil,
+                                       transcriptionUserID: userID, toggleMic: {})
+                try await capture(home, tab: .home, name: "home-transcription-\(modeName)-\(suffix)",
+                                  width: width, height: height, scheme: scheme, typeSize: typeSize)
+            }
+        }
+    }
+
     /// Approximate iPhone Duo window sizes in points: closed, open in portrait,
     /// open in landscape, and half of the open display in each orientation.
     /// Apple publishes no point sizes. These are its App Store screenshot sizes

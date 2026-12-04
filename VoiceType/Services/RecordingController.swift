@@ -1436,21 +1436,20 @@ final class RecordingController: NSObject, ObservableObject, AVAudioRecorderDele
             durationLimit: activeDurationLimit,
             mode: bridgeMode,
             expiresAt: expiresAt,
-            audioLevel: measuredKeyboardAudioLevel()
+            audioLevel: measuredKeyboardAudioReading().level
         )
         lastBridgeHeartbeatAt = now.monotonicSeconds
         if updateLiveActivity { syncLiveActivity() }
     }
 
-    private func measuredKeyboardAudioLevel() -> Double {
+    private func measuredKeyboardAudioReading() -> RecordingAudioLevelReading {
         guard bridgeMode == .keyboardRecording, isRecording,
-              let recorder, recorder.isRecording else { return 0 }
+              let recorder, recorder.isRecording else { return .zero }
         recorder.updateMeters()
-        let decibels = Double(recorder.averagePower(forChannel: 0))
-        guard decibels.isFinite else { return 0 }
-        // A bounded decibel display range makes speech visible while keeping
-        // silence at zero. Every value comes from the current recorder meter.
-        return min(1, max(0, (decibels + 60) / 60))
+        return RecordingAudioLevelMeter.measure(
+            averagePower: recorder.averagePower(forChannel: 0),
+            peakPower: recorder.peakPower(forChannel: 0)
+        )
     }
 
     private func updateKeyboardMetering() {
@@ -1466,18 +1465,28 @@ final class RecordingController: NSObject, ObservableObject, AVAudioRecorderDele
         let generation = UUID()
         let sessionID = activeSessionID
         meterGeneration = generation
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.meterGeneration == generation,
                       self.activeSessionID == sessionID, self.bridgeMode == .keyboardRecording,
                       self.isRecording else { return }
-                RecordingAudioLevelStore.publish(sessionID: sessionID, level: self.measuredKeyboardAudioLevel())
+                let reading = self.measuredKeyboardAudioReading()
+                RecordingAudioLevelStore.publish(
+                    sessionID: sessionID,
+                    level: reading.level,
+                    peak: reading.peak
+                )
             }
         }
-        timer.tolerance = 0.005
+        timer.tolerance = 0.002
         meterTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-        RecordingAudioLevelStore.publish(sessionID: sessionID, level: measuredKeyboardAudioLevel())
+        let initial = measuredKeyboardAudioReading()
+        RecordingAudioLevelStore.publish(
+            sessionID: sessionID,
+            level: initial.level,
+            peak: initial.peak
+        )
     }
 
     private func nextLiveActivityEpoch() -> UInt64 {

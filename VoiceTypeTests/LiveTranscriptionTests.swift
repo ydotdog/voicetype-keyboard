@@ -1015,6 +1015,31 @@ struct LiveTranscriptionTests {
         }
     }
 
+    @Test func homeNamesTheModelsNewRecordingsUse() {
+        let catalog = Self.catalog()
+        var preferences = DictationPreferences()
+        // Automatic names the model it stands for.
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: nil) == "Automatic")
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: Self.catalog(available: false)) == "Automatic")
+
+        preferences.model = "gpt-transcribe"
+        preferences.liveModel = "gpt-transcribe"
+        #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == "gpt-transcribe")
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "GPT Transcribe")
+        #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == "gpt-transcribe")
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "gpt-transcribe")
+
+        // A choice the service no longer lists reads as Automatic, as it records.
+        preferences.model = "retired"
+        preferences.liveModel = "retired"
+        #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == nil)
+        #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
+        #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == nil)
+        #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
+    }
+
     private static func catalog(
         available: Bool = true, defaultLive: String = "gpt-live-transcribe",
         live: [String]? = ["gpt-live-transcribe", "gpt-transcribe"]

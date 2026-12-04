@@ -5,6 +5,9 @@ import SwiftUI
 class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private let viewModel = KeyboardViewModel()
     private(set) var refreshTimer: Timer?
+    private(set) var waveformDisplayLink: CADisplayLink?
+    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
+    private var lastMeterReadUptime: TimeInterval = 0
     private var lastStateRefreshAt: TimeInterval = 0
     private var pendingAction: PendingKeyboardAction?
     private var pendingActionStartedAt: Date?
@@ -22,11 +25,11 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private let actionStack = UIStackView()
     private let micImageView = UIImageView()
     private let actionTitleLabel = UILabel()
-    private let waveStack = UIStackView()
-    private var waveHeights: [NSLayoutConstraint] = []
-    private var waveLevels = Array(repeating: CGFloat.zero, count: 10)
+    let waveformView = KeyboardAudioWaveformView()
     private var waveSessionID: String?
-    private var waveUpdatedAt: Date?
+    private var waveUpdatedAt: TimeInterval?
+    private var reduceMotionObserver: NSObjectProtocol?
+    var isReduceMotionEnabledOverride: Bool?
     private let helperLabel = UILabel()
     private var openAppController: UIHostingController<KeyboardOpenAppLink>?
     private(set) var keyboardActivationURL: URL?
@@ -54,6 +57,12 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     /// pasteboard so they never read the shared one, which prompts.
     var pasteboard: UIPasteboard = .general
 
+    /// Whether there is text to paste, which is when the Paste key shows.
+    /// Asking whether the clipboard holds text does not read it, so iOS shows
+    /// no paste notice. Without Full Access the keyboard cannot see the
+    /// clipboard at all.
+    private var clipboardHasText: Bool { hasFullAccess && pasteboard.hasStrings }
+
     private let palette = KeyboardPalette()
     private let keyboardHeight: CGFloat = 160
 
@@ -63,10 +72,14 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     isolated deinit {
         // A host can tear down its extension without a disappearance callback.
-        // The run loop retains scheduled timers even when their owner is gone.
+        // The run loop retains scheduled timers and display links even when their owner is gone.
         refreshTimer?.invalidate()
+        waveformDisplayLink?.invalidate()
         deleteRepeatTimer?.invalidate()
         noticeClearTask?.cancel()
+        if let reduceMotionObserver {
+            NotificationCenter.default.removeObserver(reduceMotionObserver)
+        }
     }
 
     override func viewDidLoad() {
@@ -78,6 +91,15 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             (controller: KeyboardViewController, _: UITraitCollection) in
             controller.applyPalette()
             controller.updateUI(force: true)
+        }
+        reduceMotionObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncWaveformMotionMode()
+            }
         }
         setupKeyboard()
         refreshKeyboardState()
@@ -210,8 +232,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         deleteButton.tintColor = palette.inkSoft
         nextKeyboardButton.backgroundColor = palette.keyGray
         nextKeyboardButton.tintColor = palette.inkSoft
-        for bar in waveStack.arrangedSubviews {
-            bar.backgroundColor = palette.live
+        waveformView.barColor = palette.live
+        waveformView.refreshColors()
+        if shouldShowLiveWaveform {
+            updateWaveformBorderGlow()
         }
         markView.setNeedsDisplay()
     }
@@ -307,31 +331,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         actionTitleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         actionTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        waveStack.axis = .horizontal
-        waveStack.alignment = .center
-        waveStack.distribution = .equalCentering
-        waveStack.spacing = 5
-        waveStack.isUserInteractionEnabled = false
-        waveStack.accessibilityElementsHidden = true
-        waveStack.accessibilityIdentifier = "keyboard.audioWaveform"
-        waveStack.translatesAutoresizingMaskIntoConstraints = false
-        waveStack.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        for index in waveLevels.indices {
-            let bar = UIView()
-            bar.backgroundColor = palette.live
-            bar.layer.cornerCurve = .continuous
-            bar.layer.cornerRadius = 2
-            bar.isUserInteractionEnabled = false
-            bar.translatesAutoresizingMaskIntoConstraints = false
-            bar.accessibilityIdentifier = "keyboard.audioLevel.\(index)"
-            let height = bar.heightAnchor.constraint(equalToConstant: 3.5)
-            waveHeights.append(height)
-            NSLayoutConstraint.activate([
-                bar.widthAnchor.constraint(equalToConstant: 3.5),
-                height
-            ])
-            waveStack.addArrangedSubview(bar)
-        }
+        waveformView.barColor = palette.live
+        waveformView.translatesAutoresizingMaskIntoConstraints = false
+        waveformView.setContentHuggingPriority(.required, for: .horizontal)
+        waveformView.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         // Normal states need no footnote. Keep failures/permission guidance
         // visible and accessible instead of hiding actionable errors.
@@ -406,7 +409,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         pasteButton.accessibilityHint = "Inserts the text on the clipboard."
         installKeyPressFeedback(on: pasteButton)
         pasteButton.addTarget(self, action: #selector(pasteTapped), for: .touchUpInside)
-        pasteButton.setContentHuggingPriority(.required, for: .horizontal)
+        // Below its width constraint, which yields to the stack only while hidden.
+        pasteButton.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         pasteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         configureIconKey(nextKeyboardButton, systemName: "globe", accessibilityLabel: "Next keyboard")
@@ -421,6 +425,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         // UIStackView gives hidden arranged views a required zero width.
         let globeWidth = nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44)
         globeWidth.priority = UILayoutPriority(999)
+        let pasteWidth = pasteButton.widthAnchor.constraint(equalToConstant: 44)
+        pasteWidth.priority = UILayoutPriority(999)
+        pasteButton.isHidden = true
+        pasteButton.alpha = 0
         // Return yields width before any 44 pt key does on narrow keyboards
         // that also show their own globe key. On wide keyboards it grows with
         // the row, up to a cap.
@@ -437,7 +445,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
             globeWidth,
             nextKeyboardButton.heightAnchor.constraint(equalToConstant: 44),
-            pasteButton.widthAnchor.constraint(equalToConstant: 44),
+            pasteWidth,
             pasteButton.heightAnchor.constraint(equalToConstant: 44),
             returnProportionalWidth,
             returnPreferredWidth,
@@ -602,14 +610,19 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         }
     }
 
+    private var isWaveformReduceMotionEnabled: Bool {
+        isReduceMotionEnabledOverride ?? UIAccessibility.isReduceMotionEnabled
+    }
+
     private func startRefreshing() {
-        let interval: TimeInterval = shouldShowLiveWaveform ? 0.05 : 0.25
+        syncWaveformDisplayLink()
+        let interval: TimeInterval = (shouldShowLiveWaveform && isWaveformReduceMotionEnabled) ? 0.12 : 0.25
         guard refreshTimer?.isValid != true || refreshTimer?.timeInterval != interval else { return }
-        stopRefreshing()
+        refreshTimer?.invalidate()
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.shouldShowLiveWaveform,
+                if self.shouldShowLiveWaveform && self.isWaveformReduceMotionEnabled,
                    ProcessInfo.processInfo.systemUptime - self.lastStateRefreshAt < 0.25 {
                     self.updateWaveform()
                 } else {
@@ -627,62 +640,131 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             && viewModel.recordingState.isRecording && pendingAction != .stoppingClip
     }
 
+    private func syncWaveformMotionMode() {
+        if isKeyboardVisible {
+            startRefreshing()
+        } else {
+            stopWaveformDisplayLink()
+        }
+        updateWaveform()
+    }
+
+    private func syncWaveformDisplayLink() {
+        let wantsDisplayLink = shouldShowLiveWaveform
+            && viewIfLoaded?.window != nil
+            && !isWaveformReduceMotionEnabled
+        if wantsDisplayLink {
+            guard waveformDisplayLink == nil else { return }
+            let proxy = WaveformDisplayLinkProxy(target: self)
+            let link = CADisplayLink(target: proxy, selector: #selector(WaveformDisplayLinkProxy.handleTick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            lastDisplayLinkTimestamp = 0
+            lastMeterReadUptime = 0
+            link.add(to: .main, forMode: .common)
+            waveformDisplayLink = link
+        } else {
+            stopWaveformDisplayLink()
+        }
+    }
+
+    private func stopWaveformDisplayLink() {
+        waveformDisplayLink?.invalidate()
+        waveformDisplayLink = nil
+        lastDisplayLinkTimestamp = 0
+        lastMeterReadUptime = 0
+    }
+
+    fileprivate func handleWaveformDisplayLink(_ link: CADisplayLink) {
+        let dt: TimeInterval
+        if lastDisplayLinkTimestamp > 0 {
+            dt = link.timestamp - lastDisplayLinkTimestamp
+        } else {
+            dt = max(1.0 / 120.0, link.targetTimestamp - link.timestamp)
+        }
+        lastDisplayLinkTimestamp = link.timestamp
+        advanceWaveformFrame(dt: dt)
+    }
+
+    /// Reads the latest real audio sample (throttled to ~120 Hz max) and steps
+    /// the frame-synchronized waveform physics. Exposed internally for tests.
+    func advanceWaveformFrame(dt: TimeInterval = 1.0 / 60.0) {
+        guard shouldShowLiveWaveform else {
+            stopWaveformDisplayLink()
+            resetWaveform()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastMeterReadUptime == 0 || now - lastMeterReadUptime >= 0.008 {
+            lastMeterReadUptime = now
+            guard ingestLatestWaveformSample(allowInitialStep: false) else { return }
+        }
+        if !isWaveformReduceMotionEnabled {
+            waveformView.step(dt: dt)
+            updateWaveformBorderGlow()
+        }
+    }
+
     private func updateWaveform() {
+        syncWaveformDisplayLink()
         guard shouldShowLiveWaveform else {
             resetWaveform()
             return
         }
+        _ = ingestLatestWaveformSample(allowInitialStep: true)
+    }
+
+    @discardableResult
+    private func ingestLatestWaveformSample(allowInitialStep: Bool) -> Bool {
         let state = viewModel.recordingState
         guard let sample = RecordingAudioLevelStore.latest(for: state.sessionID) else {
             // A stalled producer must not leave a frozen "live" sound signal.
             resetWaveform()
-            return
+            return false
         }
         if waveSessionID != state.sessionID {
             resetWaveform()
             waveSessionID = state.sessionID
         }
-        guard waveUpdatedAt != sample.date else { return }
-        waveUpdatedAt = sample.date
-        let level = CGFloat(sample.level)
-        if level == 0 {
-            waveLevels = Array(repeating: 0, count: waveLevels.count)
-        } else {
-            waveLevels.removeFirst()
-            waveLevels.append(level)
+        guard waveUpdatedAt != sample.sampledAt else { return true }
+        waveUpdatedAt = sample.sampledAt
+
+        let reduceMotion = isWaveformReduceMotionEnabled
+        let immediate = reduceMotion || !UIView.areAnimationsEnabled
+        let wasSilent = waveformView.currentEnvelope == 0
+        waveformView.ingestSample(
+            level: CGFloat(sample.level),
+            peak: CGFloat(sample.peak),
+            reduceMotion: reduceMotion,
+            immediate: immediate
+        )
+        if allowInitialStep && !immediate && wasSilent && (sample.level > 0 || sample.peak > 0) {
+            waveformView.step(dt: 1.0 / 60.0)
         }
-        renderWaveform(animated: true)
+        updateWaveformBorderGlow()
+        return true
     }
 
     private func resetWaveform() {
         waveSessionID = nil
         waveUpdatedAt = nil
-        guard waveLevels.contains(where: { $0 != 0 }) else { return }
-        waveLevels = Array(repeating: 0, count: waveLevels.count)
-        waveStack.layer.removeAllAnimations()
-        waveStack.arrangedSubviews.forEach { $0.layer.removeAllAnimations() }
-        renderWaveform(animated: false)
+        waveformView.reset()
+        if viewModel.isKeyboardRecording && pendingAction != .stoppingClip && hasFullAccess {
+            actionControl.layer.borderColor = palette.live.withAlphaComponent(0.22)
+                .resolvedColor(with: traitCollection).cgColor
+        }
     }
 
-    private func renderWaveform(animated: Bool) {
-        for (constraint, level) in zip(waveHeights, waveLevels) {
-            constraint.constant = 3.5 + 30.5 * level
-        }
-        // Interpolate between measured samples only. There is no repeating or
-        // random animation, and VoiceOver keeps the same accessible Stop action.
-        if animated && !UIAccessibility.isReduceMotionEnabled {
-            UIView.animate(withDuration: 0.06, delay: 0,
-                           options: [.beginFromCurrentState, .allowUserInteraction, .curveLinear]) {
-                self.waveStack.layoutIfNeeded()
-            }
-        } else {
-            UIView.performWithoutAnimation { self.waveStack.layoutIfNeeded() }
-        }
+    private func updateWaveformBorderGlow() {
+        guard shouldShowLiveWaveform else { return }
+        let alpha = 0.22 + 0.28 * waveformView.currentEnvelope
+        actionControl.layer.borderColor = palette.live.withAlphaComponent(alpha)
+            .resolvedColor(with: traitCollection).cgColor
     }
 
     private func stopRefreshing() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        stopWaveformDisplayLink()
     }
 
     @MainActor
@@ -776,6 +858,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             isKeyboardReady: viewModel.isKeyboardReady,
             hasFullAccess: hasFullAccess,
             hasDocumentContext: activeDocumentIdentifier != nil,
+            showsPaste: clipboardHasText,
             notice: actionNotice?.text
         )
         guard force || uiState != renderedUIState else { return }
@@ -798,6 +881,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         returnButton.isEnabled = hasDocumentContext
         deleteButton.isEnabled = hasDocumentContext
         pasteButton.isEnabled = hasDocumentContext
+        setPasteKeyShown(uiState.showsPaste)
         let helperText = actionNotice?.text ?? defaultHelperText(canUseBridge: canUseBridge, pendingAction: pendingAction)
         helperLabel.text = actionNotice?.text
         helperLabel.isHidden = actionNotice?.text.isEmpty != false
@@ -864,7 +948,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         actionControl.layer.borderWidth = 1
         actionControl.accessibilityLabel = accessibilityLabel
         if showsWave {
-            actionStack.addArrangedSubview(waveStack)
+            actionStack.addArrangedSubview(waveformView)
+            updateWaveformBorderGlow()
         } else if let systemName {
             micImageView.image = UIImage(systemName: systemName)
             micImageView.tintColor = tintColor
@@ -949,6 +1034,22 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             return
         }
         textDocumentProxy.insertText(text)
+    }
+
+    /// The Paste key takes its place in the bottom row only while there is
+    /// text to paste; the other keys close up when it leaves.
+    private func setPasteKeyShown(_ shown: Bool) {
+        guard pasteButton.isHidden == shown else { return }
+        let change = {
+            self.pasteButton.isHidden = !shown
+            self.pasteButton.alpha = shown ? 1 : 0
+            self.bottomRow.layoutIfNeeded()
+        }
+        if isKeyboardVisible, view.window != nil, !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: change)
+        } else {
+            UIView.performWithoutAnimation(change)
+        }
     }
 
     private func showNotice(_ text: String, for duration: TimeInterval = 2.5) {
@@ -1117,6 +1218,7 @@ private struct KeyboardUIState: Equatable {
     let isKeyboardReady: Bool
     let hasFullAccess: Bool
     let hasDocumentContext: Bool
+    let showsPaste: Bool
     let notice: String?
 }
 
@@ -1248,5 +1350,299 @@ private final class KeyboardMarkView: UIView {
             path.fill()
             x += barWidth + spacing
         }
+    }
+}
+
+@MainActor
+private final class WaveformDisplayLinkProxy: NSObject {
+    weak var target: KeyboardViewController?
+
+    init(target: KeyboardViewController) {
+        self.target = target
+    }
+
+    @objc func handleTick(_ link: CADisplayLink) {
+        if let target {
+            target.handleWaveformDisplayLink(link)
+        } else {
+            link.invalidate()
+        }
+    }
+}
+
+@MainActor
+final class KeyboardAudioWaveformView: UIView {
+    static let barCount = 21
+    static let barWidth: CGFloat = 3
+    static let barSpacing: CGFloat = 4
+    static let minimumBarHeight: CGFloat = 3
+    static let maximumBarHeight: CGFloat = 32
+    static let viewHeight: CGFloat = 34
+    static let totalWidth: CGFloat = CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * barSpacing
+
+    private static let heightRange: CGFloat = maximumBarHeight - minimumBarHeight
+    private static let historyCapacity = 16
+    private static let historyStep: TimeInterval = 1.0 / 60.0
+
+    var barColor: UIColor = .systemOrange {
+        didSet { refreshColors() }
+    }
+
+    private(set) var currentEnvelope: CGFloat = 0
+    private var peakEnvelope: CGFloat = 0
+    private var targetLevel: CGFloat = 0
+    private var targetPeak: CGFloat = 0
+    private var energyHistory = Array(repeating: CGFloat.zero, count: historyCapacity)
+    private var historyAccumulator: TimeInterval = 0
+    private var speechPhase: CGFloat = 0
+    private var barLevels = Array(repeating: CGFloat.zero, count: barCount)
+    private var barLayers: [CALayer] = []
+    private let distances: [CGFloat]
+    private let bellWeights: [CGFloat]
+    private let edgeOpacities: [CGFloat]
+    private let centerFocus: [CGFloat]
+    private var styleTraitRegistration: UITraitChangeRegistration?
+
+    var renderedBarHeights: [CGFloat] {
+        barLayers.map(\.bounds.height)
+    }
+
+    var renderedBarOpacities: [Float] {
+        barLayers.map(\.opacity)
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: Self.totalWidth, height: Self.viewHeight)
+    }
+
+    override init(frame: CGRect) {
+        let center = CGFloat(Self.barCount - 1) / 2
+        var distances: [CGFloat] = []
+        var bellWeights: [CGFloat] = []
+        var edgeOpacities: [CGFloat] = []
+        var centerFocus: [CGFloat] = []
+        distances.reserveCapacity(Self.barCount)
+        bellWeights.reserveCapacity(Self.barCount)
+        edgeOpacities.reserveCapacity(Self.barCount)
+        centerFocus.reserveCapacity(Self.barCount)
+
+        for index in 0..<Self.barCount {
+            let d = abs(CGFloat(index) - center) / center
+            distances.append(d)
+            bellWeights.append(0.22 + 0.78 * pow(cos(d * .pi * 0.5), 1.4))
+            edgeOpacities.append(0.45 + 0.55 * cos(d * .pi * 0.5))
+            centerFocus.append(pow(1 - d, 2))
+        }
+        self.distances = distances
+        self.bellWeights = bellWeights
+        self.edgeOpacities = edgeOpacities
+        self.centerFocus = centerFocus
+
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        accessibilityElementsHidden = true
+        accessibilityIdentifier = "keyboard.audioWaveform"
+
+        for _ in 0..<Self.barCount {
+            let barLayer = CALayer()
+            barLayer.cornerCurve = .continuous
+            barLayer.cornerRadius = Self.barWidth / 2
+            barLayer.bounds = CGRect(x: 0, y: 0, width: Self.barWidth, height: Self.minimumBarHeight)
+            layer.addSublayer(barLayer)
+            barLayers.append(barLayer)
+        }
+
+        styleTraitRegistration = registerForTraitChanges([UITraitUserInterfaceStyle.self]) {
+            (view: KeyboardAudioWaveformView, _: UITraitCollection) in
+            view.refreshColors()
+        }
+        refreshColors()
+        applyBarLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        let scale = window?.screen.scale ?? traitCollection.displayScale
+        guard scale > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for barLayer in barLayers {
+            barLayer.contentsScale = scale
+        }
+        CATransaction.commit()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let startX = (bounds.width - Self.totalWidth) * 0.5 + Self.barWidth * 0.5
+        let stride = Self.barWidth + Self.barSpacing
+        let midY = bounds.midY
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, barLayer) in barLayers.enumerated() {
+            barLayer.position = CGPoint(x: startX + CGFloat(index) * stride, y: midY)
+        }
+        CATransaction.commit()
+    }
+
+    func refreshColors() {
+        let resolved = barColor.resolvedColor(with: traitCollection).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for barLayer in barLayers {
+            barLayer.backgroundColor = resolved
+        }
+        CATransaction.commit()
+    }
+
+    func ingestSample(level: CGFloat, peak: CGFloat, reduceMotion: Bool, immediate: Bool) {
+        let clampedLevel = level.isFinite ? min(1, max(0, level)) : 0
+        let clampedPeak = peak.isFinite ? max(clampedLevel, min(1, max(0, peak))) : clampedLevel
+        targetLevel = clampedLevel
+        targetPeak = clampedPeak
+
+        guard immediate else { return }
+        if clampedLevel == 0 && clampedPeak == 0 {
+            reset()
+            return
+        }
+
+        let instantEnergy = clampedLevel * 0.65 + clampedPeak * 0.35
+        currentEnvelope = clampedLevel
+        peakEnvelope = clampedPeak
+
+        if reduceMotion {
+            for index in 0..<Self.barCount {
+                barLevels[index] = min(1, max(0, instantEnergy * bellWeights[index]))
+            }
+        } else {
+            pushHistory(instantEnergy)
+            let transient = max(0, clampedPeak - clampedLevel)
+            for index in 0..<Self.barCount {
+                let d = distances[index]
+                let delayed = sampleHistory(lagFrames: d * 8.0, instant: instantEnergy)
+                let instantWeight = max(0.15, 1.0 - 0.85 * pow(d, 0.85))
+                let rawEnergy = instantEnergy * instantWeight + delayed * (1 - instantWeight)
+                let punched = rawEnergy + transient * 0.26 * centerFocus[index]
+                barLevels[index] = min(1, max(0, punched * bellWeights[index]))
+            }
+        }
+        applyBarLayers()
+    }
+
+    func step(dt rawDT: TimeInterval) {
+        let dt = min(1.0 / 20.0, max(1.0 / 240.0, rawDT.isFinite ? rawDT : 1.0 / 60.0))
+
+        // Fast attack for instant vocal onset; smooth, gentle release when pausing.
+        let envelopeTau = targetLevel > currentEnvelope ? 0.020 : 0.115
+        let envelopeAlpha = CGFloat(1 - exp(-dt / envelopeTau))
+        currentEnvelope += (targetLevel - currentEnvelope) * envelopeAlpha
+
+        let peakTau = targetPeak > peakEnvelope ? 0.012 : 0.078
+        let peakAlpha = CGFloat(1 - exp(-dt / peakTau))
+        peakEnvelope += (targetPeak - peakEnvelope) * peakAlpha
+
+        let instantEnergy = currentEnvelope * 0.65 + peakEnvelope * 0.35
+        historyAccumulator += dt
+        while historyAccumulator >= Self.historyStep {
+            historyAccumulator -= Self.historyStep
+            pushHistory(instantEnergy)
+        }
+
+        // Phase advances strictly proportionally to measured voice energy and
+        // freezes cleanly during silence — never producing idle fake motion.
+        if currentEnvelope > 0.008 {
+            let phaseStep = CGFloat(dt) * (5.2 + 7.8 * currentEnvelope)
+            speechPhase = (speechPhase + phaseStep).truncatingRemainder(dividingBy: .pi * 2)
+        }
+
+        let transient = max(0, peakEnvelope - currentEnvelope)
+        var maxBar: CGFloat = 0
+        for index in 0..<Self.barCount {
+            let d = distances[index]
+            let delayed = sampleHistory(lagFrames: d * 8.0, instant: instantEnergy)
+            let instantWeight = max(0.15, 1.0 - 0.85 * pow(d, 0.85))
+            let rawEnergy = instantEnergy * instantWeight + delayed * (1 - instantWeight)
+            let punched = rawEnergy + transient * 0.26 * centerFocus[index]
+            let waveMod = 0.18 * sin(d * 5.8 - speechPhase) + 0.08 * cos(d * 10.5 - speechPhase * 1.6)
+            let contour = 1.0 + waveMod * min(1, rawEnergy * 2.2)
+            let barTarget = min(1, max(0, punched * bellWeights[index] * contour))
+
+            let barTau = barTarget > barLevels[index] ? 0.020 : (0.105 + 0.045 * d)
+            let barAlpha = CGFloat(1 - exp(-dt / barTau))
+            let next = barLevels[index] + (barTarget - barLevels[index]) * barAlpha
+            barLevels[index] = next
+            if next > maxBar { maxBar = next }
+        }
+
+        if targetLevel == 0 && targetPeak == 0 && currentEnvelope < 0.004 && peakEnvelope < 0.004 {
+            currentEnvelope = 0
+            peakEnvelope = 0
+            if maxBar < 0.004 {
+                for index in 0..<Self.barCount { barLevels[index] = 0 }
+                for index in 0..<Self.historyCapacity { energyHistory[index] = 0 }
+                historyAccumulator = 0
+            }
+        }
+
+        applyBarLayers()
+    }
+
+    func reset() {
+        targetLevel = 0
+        targetPeak = 0
+        currentEnvelope = 0
+        peakEnvelope = 0
+        historyAccumulator = 0
+        speechPhase = 0
+        var hadNonZero = false
+        for index in 0..<Self.barCount where barLevels[index] != 0 {
+            barLevels[index] = 0
+            hadNonZero = true
+        }
+        for index in 0..<Self.historyCapacity {
+            energyHistory[index] = 0
+        }
+        if hadNonZero {
+            applyBarLayers()
+        }
+    }
+
+    private func pushHistory(_ value: CGFloat) {
+        for index in stride(from: Self.historyCapacity - 1, through: 1, by: -1) {
+            energyHistory[index] = energyHistory[index - 1]
+        }
+        energyHistory[0] = value
+    }
+
+    private func sampleHistory(lagFrames: CGFloat, instant: CGFloat) -> CGFloat {
+        guard lagFrames > 0 else { return instant }
+        let maxLag = CGFloat(Self.historyCapacity)
+        let clampedLag = min(maxLag, lagFrames)
+        let lowerIndex = Int(floor(clampedLag))
+        let fraction = clampedLag - CGFloat(lowerIndex)
+        let lowerValue = lowerIndex == 0 ? instant : energyHistory[lowerIndex - 1]
+        let upperIndex = min(Self.historyCapacity, lowerIndex + 1)
+        let upperValue = upperIndex == 0 ? instant : energyHistory[upperIndex - 1]
+        return lowerValue + (upperValue - lowerValue) * fraction
+    }
+
+    private func applyBarLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for index in 0..<Self.barCount {
+            let level = barLevels[index]
+            let height = Self.minimumBarHeight + Self.heightRange * level
+            barLayers[index].bounds.size = CGSize(width: Self.barWidth, height: height)
+            let activity = 0.55 + 0.45 * min(1, level * 1.4)
+            barLayers[index].opacity = Float(edgeOpacities[index] * activity)
+        }
+        CATransaction.commit()
     }
 }

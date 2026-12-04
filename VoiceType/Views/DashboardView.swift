@@ -510,7 +510,8 @@ struct HomeScreen: View {
             isBusy: recorder.isStarting || recorder.isProcessing || recorder.isRecording,
             hasNegativeBalance: account.balanceUSDMicros < 0,
             errorMessage: recorder.errorMessage ?? account.errorMessage,
-            partialTranscript: recorder.partialTranscript
+            partialTranscript: recorder.partialTranscript,
+            transcriptionUserID: account.userID
         ) {
             Task {
                 if recorder.isKeyboardSessionActive {
@@ -558,6 +559,8 @@ struct HomeContent: View {
     let errorMessage: String?
     /// Text heard so far in the clip being recorded live or transcribed.
     var partialTranscript = ""
+    /// The account whose transcription mode and model Home shows and changes.
+    var transcriptionUserID: String?
     let toggleMic: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -619,6 +622,11 @@ struct HomeContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .panelStyle()
             } secondary: {
+                if let transcriptionUserID, !transcriptionUserID.isEmpty {
+                    TranscriptionQuickSettings(userID: transcriptionUserID)
+                        .id(transcriptionUserID)
+                }
+
                 RecordingLimitPicker(selection: $durationLimit, isDisabled: isBusy && micState != .recording && micState != .ready)
 
                 Text("While enabled, your microphone stays active in the background. Only clips you record from the keyboard are sent for transcription.")

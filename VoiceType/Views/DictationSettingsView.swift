@@ -561,3 +561,189 @@ struct TranscriptionModelSettingsView: View {
         return "Retires " + date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt))
     }
 }
+
+/// Home's shortcut to the choices in Settings → Transcription mode & model:
+/// each row names what new recordings use and opens a menu to change it.
+struct TranscriptionQuickSettings: View {
+    private typealias Settings = TranscriptionModelSettingsView
+
+    let userID: String
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var preferences: DictationPreferences
+    @State private var catalog: TranscriptionModelCatalog?
+
+    init(userID: String, catalog: TranscriptionModelCatalog? = TranscriptionModelCatalogStore.load()) {
+        self.userID = userID
+        _preferences = State(initialValue: DictationPreferencesStore.load(userID: userID))
+        _catalog = State(initialValue: catalog)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Transcription")
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(1.8)
+                .textCase(.uppercase)
+                .foregroundStyle(AppTheme.secondary)
+
+            VStack(spacing: 0) {
+                row("Mode", value: Settings.title(for: preferences.mode), identifier: "home.transcriptionMode") {
+                    ForEach(TranscriptionMode.allCases) { option in
+                        item(Settings.title(for: option), detail: Settings.caption(for: option),
+                             isSelected: preferences.mode == option) { $0.mode = option }
+                    }
+                }
+                if preferences.mode == .live, let live = Settings.offeredLive(in: catalog) {
+                    Divider()
+                    row("Live model", value: Self.liveModelSummary(preferences, in: catalog), identifier: "home.liveModel") {
+                        item("Automatic", detail: Settings.automaticDetail(for: live),
+                             isSelected: Self.liveSelection(preferences, in: catalog) == nil) { $0.liveModel = nil }
+                        ForEach(live.models) { model in
+                            item(model.name, detail: Settings.detail(for: model),
+                                 isSelected: Self.liveSelection(preferences, in: catalog) == model.id) { $0.liveModel = model.id }
+                        }
+                    }
+                }
+                Divider()
+                row(preferences.mode == .live ? "Upload model" : "Model",
+                    value: Self.modelSummary(preferences, in: catalog), identifier: "home.transcriptionModel") {
+                    item("Automatic", detail: catalog.map { "Uses the service default, currently \($0.defaultModelName)." }
+                         ?? "Uses the service default.",
+                         isSelected: Self.selection(preferences, in: catalog) == nil) { $0.model = nil }
+                    ForEach(catalog?.models ?? []) { model in
+                        item(model.name, detail: Settings.detail(for: model),
+                             isSelected: Self.selection(preferences, in: catalog) == model.id) { $0.model = model.id }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .background(AppTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(AppTheme.border, lineWidth: 1)
+            }
+
+            if let note = Settings.note(for: preferences.mode, model: Self.selection(preferences, in: catalog), in: catalog) {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .tint(AppTheme.coral)
+        .onAppear(perform: reload)
+        // Settings edits the same choices, and the model list is saved when it
+        // refreshes; both land in the standard defaults.
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+            .receive(on: RunLoop.main)) { _ in reload() }
+        .task {
+            guard catalog == nil else { return }
+            await TranscriptionModelCatalogStore.refresh()
+            reload()
+        }
+    }
+
+    private func row<Options: View>(
+        _ title: String, value: String, identifier: String, @ViewBuilder options: () -> Options
+    ) -> some View {
+        Menu(content: options) {
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).foregroundStyle(AppTheme.ink)
+                        rowValue(value)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 10)
+                } else {
+                    HStack(spacing: 12) {
+                        Text(title).foregroundStyle(AppTheme.ink).fixedSize()
+                        Spacer(minLength: 8)
+                        rowValue(value)
+                    }
+                }
+            }
+            .font(.body)
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+        .accessibilityHint("Opens a menu to change it.")
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func rowValue(_ value: String) -> some View {
+        HStack(spacing: 6) {
+            // A narrow row keeps the model's name and drops the "Auto" before it.
+            ViewThatFits(in: .horizontal) {
+                Text(value)
+                Text(value.hasPrefix(Self.automaticPrefix) ? String(value.dropFirst(Self.automaticPrefix.count)) : value)
+            }
+            .lineLimit(1)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.footnote.weight(.semibold))
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(AppTheme.secondary)
+    }
+
+    /// A menu item with a checkmark on the current choice.
+    private func item(
+        _ title: String, detail: String, isSelected: Bool, change: @escaping (inout DictationPreferences) -> Void
+    ) -> some View {
+        Toggle(isOn: Binding(get: { isSelected }, set: { if $0 { update(change) } })) {
+            Text(title)
+            Text(detail)
+        }
+    }
+
+    /// Saves one choice and keeps the other preferences as they are.
+    private func update(_ change: (inout DictationPreferences) -> Void) {
+        var latest = DictationPreferencesStore.load(userID: userID)
+        change(&latest)
+        DictationPreferencesStore.save(latest, userID: userID)
+        preferences = latest
+    }
+
+    private func reload() {
+        let latest = DictationPreferencesStore.load(userID: userID)
+        if latest != preferences { preferences = latest }
+        if let saved = TranscriptionModelCatalogStore.load(), saved != catalog { catalog = saved }
+    }
+
+    /// The chosen upload model, or nil for Automatic. A choice the service no
+    /// longer lists is Automatic, as it is when recording.
+    static func selection(_ preferences: DictationPreferences, in catalog: TranscriptionModelCatalog?) -> String? {
+        guard let model = preferences.model, catalog?.models.contains(where: { $0.id == model }) == true else { return nil }
+        return model
+    }
+
+    static func liveSelection(_ preferences: DictationPreferences, in catalog: TranscriptionModelCatalog?) -> String? {
+        guard let model = preferences.liveModel,
+              Settings.offeredLive(in: catalog)?.models.contains(where: { $0.id == model }) == true else { return nil }
+        return model
+    }
+
+    private static let automaticPrefix = "Auto · "
+
+    /// Names the model uploads use; Automatic also names the model it means.
+    static func modelSummary(_ preferences: DictationPreferences, in catalog: TranscriptionModelCatalog?) -> String {
+        guard let catalog else { return "Automatic" }
+        if let id = selection(preferences, in: catalog), let model = catalog.models.first(where: { $0.id == id }) {
+            return model.name
+        }
+        return automaticPrefix + catalog.defaultModelName
+    }
+
+    static func liveModelSummary(_ preferences: DictationPreferences, in catalog: TranscriptionModelCatalog?) -> String {
+        guard let live = Settings.offeredLive(in: catalog) else { return "Automatic" }
+        if let id = liveSelection(preferences, in: catalog), let model = live.models.first(where: { $0.id == id }) {
+            return model.name
+        }
+        guard let model = live.models.first(where: { $0.id == live.defaultModel }) ?? live.models.first else { return "Automatic" }
+        return automaticPrefix + model.name
+    }
+}

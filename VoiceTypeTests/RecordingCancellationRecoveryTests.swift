@@ -630,12 +630,19 @@ struct RecordingCancellationRecoveryTests {
         RecordingBridgeStore.requestStartClip()
         try await waitUntil { controller.isKeyboardRecording }
         let state = RecordingBridgeStore.state
-        audio.averagePowerValue = -12
+        audio.averagePowerValue = -16
+        audio.peakPowerValue = -7
+        let expected = RecordingAudioLevelMeter.measure(averagePower: -16, peakPower: -7)
         for _ in 0..<100 {
-            if RecordingAudioLevelStore.latest(for: state.sessionID)?.level == 0.8 { break }
+            if let sample = RecordingAudioLevelStore.latest(for: state.sessionID),
+               abs(sample.level - expected.level) < 0.0001,
+               abs(sample.peak - expected.peak) < 0.0001 { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(RecordingAudioLevelStore.latest(for: state.sessionID)?.level == 0.8)
+        let published = try #require(RecordingAudioLevelStore.latest(for: state.sessionID))
+        #expect(abs(published.level - expected.level) < 0.0001)
+        #expect(abs(published.peak - expected.peak) < 0.0001)
+        #expect(published.peak > published.level)
         #expect(RecordingBridgeStore.state.updatedAt == state.updatedAt)
         controller.cancel()
         try await Task.sleep(for: .milliseconds(80))
@@ -718,18 +725,27 @@ struct RecordingCancellationRecoveryTests {
         #expect(audio.meterUpdates > 0)
         #expect(RecordingBridgeStore.state.audioLevel == 0)
 
-        for (power, expected) in [(Float(-30), 0.5), (Float(0), 1.0), (Float(-160), 0.0), (Float.nan, 0.0)] {
-            audio.averagePowerValue = power
+        let cases: [(average: Float, peak: Float, expected: Double)] = [
+            (-52, -45, 0.0),
+            (-30, -18, RecordingAudioLevelMeter.measure(averagePower: -30, peakPower: -18).level),
+            (0, 0, 1.0),
+            (-160, -160, 0.0),
+            (.nan, .nan, 0.0)
+        ]
+        for entry in cases {
+            audio.averagePowerValue = entry.average
+            audio.peakPowerValue = entry.peak
             elapsed += 1.1
             let previousSamples = audio.meterUpdates
             NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
             try await waitUntil {
-                audio.meterUpdates > previousSamples && abs(RecordingBridgeStore.state.audioLevel - expected) < 0.0001
+                audio.meterUpdates > previousSamples && abs(RecordingBridgeStore.state.audioLevel - entry.expected) < 0.0001
             }
-            #expect(abs(RecordingBridgeStore.state.audioLevel - expected) < 0.0001)
+            #expect(abs(RecordingBridgeStore.state.audioLevel - entry.expected) < 0.0001)
         }
 
         audio.averagePowerValue = -12
+        audio.peakPowerValue = -6
         elapsed += 1.1
         let previousSamples = audio.meterUpdates
         NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -1018,6 +1034,7 @@ private final class CaptureTestRecorder: AVAudioRecorder, @unchecked Sendable {
     var capturedTime: TimeInterval = 0
     var capturing = false
     var averagePowerValue: Float = -160
+    var peakPowerValue: Float = -160
     var meterUpdates = 0
     var pauseCalls = 0
     var recordCalls = 0
@@ -1039,4 +1056,5 @@ private final class CaptureTestRecorder: AVAudioRecorder, @unchecked Sendable {
     override func stop() { capturing = false }
     override func updateMeters() { meterUpdates += 1 }
     override func averagePower(forChannel channelNumber: Int) -> Float { averagePowerValue }
+    override func peakPower(forChannel channelNumber: Int) -> Float { peakPowerValue }
 }

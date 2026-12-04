@@ -34,6 +34,9 @@ struct KeyboardLifecycleTests {
             let animationsWereEnabled = UIView.areAnimationsEnabled
             UIView.setAnimationsEnabled(false)
             defer { UIView.setAnimationsEnabled(animationsWereEnabled) }
+            let pasteboard = try privatePasteboard()
+            defer { UIPasteboard.remove(withName: pasteboard.name) }
+            pasteboard.string = "Copied text"
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceTypeUIReview", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             // 466, 669 and 951 pt approximate iPhone Duo: closed, open in
@@ -51,6 +54,7 @@ struct KeyboardLifecycleTests {
                         }
                         let controller = FixtureKeyboardController()
                         controller.fullAccess = stateName != "access"
+                        controller.pasteboard = pasteboard
                         controller.proxy.testDocumentIdentifier = UUID()
                         controller.proxy.testKeyboardAppearance = style == .dark ? .dark : .light
                         try withVisibleController(controller) {
@@ -60,10 +64,11 @@ struct KeyboardLifecycleTests {
                             if stateName == "recording" {
                                 // Known synthetic meter samples for visual QA;
                                 // production obtains these from AVAudioRecorder.
-                                let base = Date().addingTimeInterval(-0.3)
-                                for (index, level) in [0.12, 0.2, 0.38, 0.75, 0.95, 0.72, 0.44, 0.6, 0.35, 0.18].enumerated() {
+                                let base = Date().addingTimeInterval(-0.2)
+                                for (index, level) in [0.18, 0.28, 0.45, 0.78, 0.94, 0.68, 0.52, 0.84, 0.70, 0.76].enumerated() {
                                     setBridge(.keyboardRecording, audioLevel: level,
-                                              updatedAt: base.addingTimeInterval(Double(index) * 0.025))
+                                              peak: min(1, level + 0.1),
+                                              updatedAt: base.addingTimeInterval(Double(index) * 0.018))
                                     controller.textDidChange(nil)
                                 }
                             }
@@ -77,13 +82,20 @@ struct KeyboardLifecycleTests {
                             controller.view.setNeedsLayout()
                             controller.view.layoutIfNeeded()
                             if stateName == "recording" {
-                                for index in 0..<10 {
-                                    let bar = try #require(descendant("keyboard.audioLevel.\(index)", in: controller.view))
-                                    #expect(abs(bar.bounds.width - 3.5) <= 1 / bar.traitCollection.displayScale)
-                                    #expect(bar.bounds.height > 3.5)
-                                }
+                                let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
+                                let heights = wave.renderedBarHeights
+                                #expect(heights.count == KeyboardAudioWaveformView.barCount)
+                                #expect(heights.allSatisfy { $0 > KeyboardAudioWaveformView.minimumBarHeight })
+                                #expect(heights[KeyboardAudioWaveformView.barCount / 2] > heights[0])
+                                let waveFrame = wave.convert(wave.bounds, to: controller.view)
+                                let waveAction = try control("keyboard.primaryAction", in: controller)
+                                #expect(waveAction.convert(waveAction.bounds, to: controller.view).contains(waveFrame))
                             }
-                            for identifier in ["keyboard.paste", "keyboard.return", "keyboard.delete"] {
+                            // Without Full Access the clipboard is out of
+                            // reach, so the Paste key stays out of the row.
+                            let showsPaste = stateName != "access"
+                            #expect(try control("keyboard.paste", in: controller).isHidden == !showsPaste)
+                            for identifier in (showsPaste ? ["keyboard.paste"] : []) + ["keyboard.return", "keyboard.delete"] {
                                 let key = try control(identifier, in: controller)
                                 #expect(key.bounds.width >= 44 && key.bounds.height >= 44)
                                 let frame = key.convert(key.bounds, to: controller.view)
@@ -161,41 +173,117 @@ struct KeyboardLifecycleTests {
         }
     }
 
+    @Test func teardownDuringLiveRecordingInvalidatesDisplayLinkAndTimer() async throws {
+        try await withCleanStores {
+            setBridge(.keyboardRecording, audioLevel: 0.6)
+            weak var releasedController: FixtureKeyboardController?
+            weak var releasedDisplayLink: CADisplayLink?
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
+            let host = KeyboardTestHostController()
+            window.rootViewController = host
+            window.isHidden = false
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            let timer: Timer = try autoreleasepool {
+                let controller = FixtureKeyboardController()
+                controller.isReduceMotionEnabledOverride = false
+                controller.proxy.testDocumentIdentifier = UUID()
+                releasedController = controller
+                host.addChild(controller)
+                controller.loadViewIfNeeded()
+                host.view.addSubview(controller.view)
+                controller.view.frame = host.view.bounds
+                controller.didMove(toParent: host)
+                setVisible(true, controller: controller)
+                let link = try #require(controller.waveformDisplayLink)
+                releasedDisplayLink = link
+                let activeTimer = try #require(controller.refreshTimer)
+                // Tear down without viewWillDisappear to mirror sudden extension kill.
+                controller.willMove(toParent: nil)
+                controller.view.removeFromSuperview()
+                controller.removeFromParent()
+                return activeTimer
+            }
+            defer { timer.invalidate() }
+            for _ in 0..<50 {
+                if releasedController == nil && releasedDisplayLink == nil { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(releasedController == nil)
+            #expect(releasedDisplayLink == nil)
+            #expect(!timer.isValid)
+        }
+    }
+
     @Test func waveformRespondsToMeasuredSoundAndSilenceWithoutReplayingSamples() throws {
         try withCleanStores {
             setBridge(.keyboardReady)
             let controller = FixtureKeyboardController()
+            controller.isReduceMotionEnabledOverride = false
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
                 #expect(controller.refreshTimer?.timeInterval == 0.25)
+                #expect(controller.waveformDisplayLink == nil)
                 let action = try control("keyboard.primaryAction", in: controller)
-                setBridge(.keyboardRecording, audioLevel: 0.2)
+                let minHeight = KeyboardAudioWaveformView.minimumBarHeight
+                let centerIndex = KeyboardAudioWaveformView.barCount / 2
+
+                setBridge(.keyboardRecording, audioLevel: 0.25, peak: 0.35)
                 controller.textDidChange(nil)
                 controller.view.layoutIfNeeded()
-                let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view))
-                let bars = try (0..<10).map { try #require(descendant("keyboard.audioLevel.\($0)", in: wave)) }
-                let quiet = bars.map(\.bounds.height)
-                #expect(quiet.last! > 3.5)
-                #expect(controller.refreshTimer?.timeInterval == 0.05)
-                for _ in 0..<3 { controller.textDidChange(nil) }
-                #expect(bars.map(\.bounds.height) == quiet)
+                let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
+                let quiet = wave.renderedBarHeights
+                #expect(quiet.count == KeyboardAudioWaveformView.barCount)
+                #expect(quiet[centerIndex] > minHeight)
+                #expect(controller.waveformDisplayLink != nil)
+                #expect(controller.refreshTimer?.timeInterval == 0.25)
 
-                setBridge(.keyboardRecording, audioLevel: 0.9)
+                // Re-running state refreshes with the same sample must not replay it.
+                for _ in 0..<3 { controller.textDidChange(nil) }
+                #expect(wave.renderedBarHeights == quiet)
+
+                // Louder speech with a sharp peak rises rapidly across the sculpted bell.
+                let now = Date()
+                setBridge(.keyboardRecording, audioLevel: 0.9, peak: 1.0, updatedAt: now.addingTimeInterval(-0.08))
                 controller.textDidChange(nil)
-                #expect(bars.last!.bounds.height > quiet.last!)
-                #expect(bars[8].bounds.height == quiet.last!)
+                for _ in 0..<3 { controller.advanceWaveformFrame(dt: 1.0 / 60.0) }
+                let loud = wave.renderedBarHeights
+                #expect(loud[centerIndex] > quiet[centerIndex])
+                #expect(loud[centerIndex] > loud[0])
+                #expect(abs(loud[0] - loud[KeyboardAudioWaveformView.barCount - 1]) < 0.01)
                 #expect(action.accessibilityLabel == "Tap to finish recording")
                 #expect(action === (try control("keyboard.primaryAction", in: controller)))
 
-                setBridge(.keyboardRecording, audioLevel: 0)
+                // Silence glides smoothly down and settles cleanly to motionless resting dots.
+                let silenceBase = Date().addingTimeInterval(-0.06)
+                setBridge(.keyboardRecording, audioLevel: 0, peak: 0, updatedAt: silenceBase)
                 controller.textDidChange(nil)
-                #expect(bars.allSatisfy { abs($0.bounds.height - 3.5) <= 1 / $0.traitCollection.displayScale })
-                setBridge(.keyboardRecording, audioLevel: 1)
+                controller.advanceWaveformFrame(dt: 1.0 / 60.0)
+                let midRelease = wave.renderedBarHeights[centerIndex]
+                #expect(midRelease < loud[centerIndex] && midRelease > minHeight)
+                for frame in 1...55 {
+                    setBridge(.keyboardRecording, audioLevel: 0, peak: 0,
+                              updatedAt: silenceBase.addingTimeInterval(Double(frame) * 0.001))
+                    controller.advanceWaveformFrame(dt: 1.0 / 60.0)
+                }
+                let settled = wave.renderedBarHeights
+                #expect(settled.allSatisfy { abs($0 - minHeight) <= 0.01 })
+                // Further silent frames never invent idle motion.
+                for _ in 0..<10 { controller.advanceWaveformFrame(dt: 1.0 / 60.0) }
+                #expect(wave.renderedBarHeights == settled)
+
+                // Tapping the waveform pill stops recording and tears down the display link immediately.
+                setBridge(.keyboardRecording, audioLevel: 1, peak: 1, updatedAt: Date())
                 controller.textDidChange(nil)
+                controller.advanceWaveformFrame(dt: 1.0 / 60.0)
+                #expect(wave.renderedBarHeights[centerIndex] > minHeight)
                 action.sendActions(for: .touchUpInside)
                 #expect(RecordingBridgeStore.latestCommand?.action == .stopClip)
                 #expect(action.accessibilityLabel == "Transcribing")
-                #expect(bars.allSatisfy { abs($0.bounds.height - 3.5) <= 1 / $0.traitCollection.displayScale })
+                #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
+                #expect(controller.waveformDisplayLink == nil)
                 #expect(controller.refreshTimer?.timeInterval == 0.25)
             }
         }
@@ -203,30 +291,70 @@ struct KeyboardLifecycleTests {
 
     @Test func waveformClearsWhenSamplesStallAccessIsRevokedOrKeyboardLeaves() throws {
         try withCleanStores {
-            setBridge(.keyboardRecording, audioLevel: 1)
+            setBridge(.keyboardRecording, audioLevel: 1, peak: 1)
             let controller = FixtureKeyboardController()
+            controller.isReduceMotionEnabledOverride = false
             controller.proxy.testDocumentIdentifier = UUID()
+            let minHeight = KeyboardAudioWaveformView.minimumBarHeight
+            let centerIndex = KeyboardAudioWaveformView.barCount / 2
             try withVisibleController(controller) {
                 controller.view.layoutIfNeeded()
-                let bar = try #require(descendant("keyboard.audioLevel.9", in: controller.view))
-                #expect(bar.bounds.height > 3.5)
-                setBridge(.keyboardRecording, audioLevel: 1, updatedAt: Date().addingTimeInterval(-1))
+                let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
+                #expect(wave.renderedBarHeights[centerIndex] > minHeight)
+                #expect(controller.waveformDisplayLink != nil)
+
+                // Stalled producer resets immediately.
+                setBridge(.keyboardRecording, audioLevel: 1, peak: 1, updatedAt: Date().addingTimeInterval(-1))
                 controller.textDidChange(nil)
-                #expect(abs(bar.bounds.height - 3.5) <= 1 / bar.traitCollection.displayScale)
-                setBridge(.keyboardRecording, audioLevel: 1)
+                #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
+
+                // Fresh sample resumes.
+                setBridge(.keyboardRecording, audioLevel: 1, peak: 1)
                 controller.textDidChange(nil)
-                #expect(bar.bounds.height > 3.5)
+                #expect(wave.renderedBarHeights[centerIndex] > minHeight)
+
+                // Revoking Full Access resets immediately and stops the display link.
                 controller.fullAccess = false
                 controller.textDidChange(nil)
-                #expect(abs(bar.bounds.height - 3.5) <= 1 / bar.traitCollection.displayScale)
+                #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
+                #expect(controller.waveformDisplayLink == nil)
                 #expect(controller.refreshTimer?.timeInterval == 0.25)
+
+                // Restoring Full Access resumes live waveform.
                 controller.fullAccess = true
                 controller.textDidChange(nil)
                 controller.view.layoutIfNeeded()
-                #expect(bar.bounds.height > 3.5)
+                #expect(wave.renderedBarHeights[centerIndex] > minHeight)
+                #expect(controller.waveformDisplayLink != nil)
+
+                // Leaving the screen resets bars and stops both timer and display link.
                 setVisible(false, controller: controller)
-                #expect(abs(bar.bounds.height - 3.5) <= 1 / bar.traitCollection.displayScale)
+                #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
+                #expect(controller.waveformDisplayLink == nil)
                 #expect(controller.refreshTimer == nil)
+            }
+        }
+    }
+
+    @Test func waveformRespectsReduceMotionWithoutRunningDisplayLink() throws {
+        try withCleanStores {
+            setBridge(.keyboardRecording, audioLevel: 0.7, peak: 0.9)
+            let controller = FixtureKeyboardController()
+            controller.isReduceMotionEnabledOverride = true
+            controller.proxy.testDocumentIdentifier = UUID()
+            let minHeight = KeyboardAudioWaveformView.minimumBarHeight
+            let centerIndex = KeyboardAudioWaveformView.barCount / 2
+            try withVisibleController(controller) {
+                let wave = try #require(descendant("keyboard.audioWaveform", in: controller.view) as? KeyboardAudioWaveformView)
+                #expect(controller.waveformDisplayLink == nil)
+                #expect(controller.refreshTimer?.timeInterval == 0.12)
+                let active = wave.renderedBarHeights
+                #expect(active[centerIndex] > active[0])
+                #expect(active[0] > minHeight)
+
+                setBridge(.keyboardRecording, audioLevel: 0, peak: 0, updatedAt: Date().addingTimeInterval(0.05))
+                controller.textDidChange(nil)
+                #expect(wave.renderedBarHeights.allSatisfy { abs($0 - minHeight) <= 0.01 })
             }
         }
     }
@@ -386,16 +514,45 @@ struct KeyboardLifecycleTests {
     @Test func disposableMeterRejectsOtherSessionsAndExpiredSamples() {
         withCleanStores {
             let now = Date()
-            RecordingAudioLevelStore.publish(sessionID: "current", level: 1.5, at: now)
-            #expect(RecordingAudioLevelStore.latest(for: "current", at: now)?.level == 1)
+            RecordingAudioLevelStore.publish(sessionID: "current", level: 1.5, peak: 2.0, at: now)
+            let clamped = RecordingAudioLevelStore.latest(for: "current", at: now)
+            #expect(clamped?.level == 1)
+            #expect(clamped?.peak == 1)
+            RecordingAudioLevelStore.publish(sessionID: "current", level: 0.4, peak: 0.85, at: now)
+            let active = RecordingAudioLevelStore.latest(for: "current", at: now)
+            #expect(active?.level == 0.4)
+            #expect(active?.peak == 0.85)
             #expect(RecordingAudioLevelStore.latest(for: "previous", at: now) == nil)
-            #expect(RecordingAudioLevelStore.latest(for: "current", at: now.addingTimeInterval(0.5)) == nil)
+            #expect(RecordingAudioLevelStore.latest(for: "current", at: now.addingTimeInterval(0.4)) == nil)
             #expect(RecordingAudioLevelStore.latest(for: "current", at: now.addingTimeInterval(-0.2)) == nil)
-            RecordingAudioLevelStore.publish(sessionID: "current", level: .nan, at: now)
-            #expect(RecordingAudioLevelStore.latest(for: "current", at: now)?.level == 0)
+            RecordingAudioLevelStore.publish(sessionID: "current", level: .nan, peak: .infinity, at: now)
+            let sanitized = RecordingAudioLevelStore.latest(for: "current", at: now)
+            #expect(sanitized?.level == 0)
+            #expect(sanitized?.peak == 0)
             RecordingAudioLevelStore.clear()
             #expect(RecordingAudioLevelStore.latest(for: "current", at: now) == nil)
         }
+    }
+
+    @Test func audioLevelMeterGatesRoomNoiseAndRespondsToTransientPeaks() {
+        // Quiet room ambient noise stays cleanly at zero.
+        #expect(RecordingAudioLevelMeter.measure(averagePower: -160, peakPower: -160) == .zero)
+        #expect(RecordingAudioLevelMeter.measure(averagePower: -52, peakPower: -45) == .zero)
+        #expect(RecordingAudioLevelMeter.measure(averagePower: .nan, peakPower: -10) == .zero)
+
+        // Speech levels increase monotonically and hit full range on loud speech.
+        let soft = RecordingAudioLevelMeter.measure(averagePower: -34, peakPower: -24)
+        let normal = RecordingAudioLevelMeter.measure(averagePower: -24, peakPower: -14)
+        let loud = RecordingAudioLevelMeter.measure(averagePower: -8, peakPower: -4)
+        #expect(soft.level > 0.2 && soft.level < normal.level)
+        #expect(normal.level > 0.5 && normal.level < loud.level)
+        #expect(loud.level == 1 && loud.peak == 1)
+
+        // A sharp syllable onset (high peak while average lags behind) lifts immediately.
+        let steadyQuiet = RecordingAudioLevelMeter.measure(averagePower: -42, peakPower: -42)
+        let onsetTransient = RecordingAudioLevelMeter.measure(averagePower: -42, peakPower: -14)
+        #expect(onsetTransient.level > steadyQuiet.level + 0.3)
+        #expect(onsetTransient.peak > onsetTransient.level)
     }
 
     @Test func anAppearanceCallbackWithoutAWindowCannotArmRecording() throws {
@@ -601,16 +758,31 @@ struct KeyboardLifecycleTests {
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
                 let paste = try control("keyboard.paste", in: controller)
-                #expect(paste.isEnabled)
+                let returnKey = try control("keyboard.return", in: controller)
+                // Nothing to paste: the key stays out of the row, and the
+                // remaining keys stay centered.
+                #expect(paste.isHidden)
+                controller.view.layoutIfNeeded()
+                let rowWithoutPaste = try #require(returnKey.superview).frame
+                #expect(abs(rowWithoutPaste.midX - controller.view.bounds.midX) <= 1)
+
                 pasteboard.string = "Copied from another app"
+                controller.textDidChange(nil)
+                #expect(!paste.isHidden && paste.isEnabled)
+                controller.view.layoutIfNeeded()
+                #expect(paste.bounds.width >= 44 && paste.bounds.height >= 44)
+                #expect(try #require(returnKey.superview).frame.width > rowWithoutPaste.width)
                 paste.sendActions(for: .touchUpInside)
                 #expect(controller.proxy.insertedTexts == ["Copied from another app"])
 
+                // Emptied since the last refresh: the tap explains instead of
+                // inserting, and the key leaves.
                 pasteboard.items = []
                 paste.sendActions(for: .touchUpInside)
                 #expect(controller.proxy.insertedTexts == ["Copied from another app"])
                 let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
                 #expect(helper.text == "The clipboard has no text to paste.")
+                #expect(paste.isHidden)
             }
         } }
     }
@@ -623,12 +795,14 @@ struct KeyboardLifecycleTests {
             controller.fullAccess = false
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
-                try control("keyboard.paste", in: controller).sendActions(for: .touchUpInside)
+                let paste = try control("keyboard.paste", in: controller)
+                #expect(paste.isHidden)
+                paste.sendActions(for: .touchUpInside)
                 #expect(controller.proxy.insertedTexts.isEmpty)
                 controller.fullAccess = true
                 controller.proxy.testDocumentIdentifier = nil
                 controller.textDidChange(nil)
-                let paste = try control("keyboard.paste", in: controller)
+                #expect(!paste.isHidden)
                 #expect(!paste.isEnabled)
                 paste.sendActions(for: .touchUpInside)
                 #expect(controller.proxy.insertedTexts.isEmpty)
@@ -639,8 +813,12 @@ struct KeyboardLifecycleTests {
     @Test func compactKeyboardWithOwnGlobeKeepsEveryTextKeyReachable() throws {
         try withCleanStores {
             setBridge(.keyboardReady)
+            let pasteboard = try privatePasteboard()
+            defer { UIPasteboard.remove(withName: pasteboard.name) }
+            pasteboard.string = "Copied text"
             let controller = FixtureKeyboardController()
             controller.showGlobe = true
+            controller.pasteboard = pasteboard
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
                 controller.view.frame.size.width = 320
@@ -751,10 +929,14 @@ struct KeyboardLifecycleTests {
     /// Reading `UIPasteboard.general` from a test shows the system paste
     /// prompt and stalls the run, so paste tests get a throwaway pasteboard.
     private func withPrivatePasteboard(body: (UIPasteboard) throws -> Void) throws {
-        let name = UIPasteboard.Name("voicetype-tests-\(UUID().uuidString)")
-        let pasteboard = try #require(UIPasteboard(name: name, create: true))
-        defer { UIPasteboard.remove(withName: name) }
+        let pasteboard = try privatePasteboard()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
         try body(pasteboard)
+    }
+
+    /// An empty clipboard of the test's own. The caller removes it.
+    private func privatePasteboard() throws -> UIPasteboard {
+        try #require(UIPasteboard(name: UIPasteboard.Name("voicetype-tests-\(UUID().uuidString)"), create: true))
     }
 
     private func descendant(_ identifier: String, in view: UIView) -> UIView? {
@@ -776,9 +958,9 @@ struct KeyboardLifecycleTests {
         controller.textDidChange(nil)
     }
 
-    private func setBridge(_ mode: RecordingBridgeMode, audioLevel: Double = 0, updatedAt: Date = Date()) {
+    private func setBridge(_ mode: RecordingBridgeMode, audioLevel: Double = 0, peak: Double? = nil, updatedAt: Date = Date()) {
         if mode == .keyboardRecording {
-            RecordingAudioLevelStore.publish(sessionID: "keyboard-lifecycle-test", level: audioLevel, at: updatedAt)
+            RecordingAudioLevelStore.publish(sessionID: "keyboard-lifecycle-test", level: audioLevel, peak: peak, at: updatedAt)
         } else {
             RecordingAudioLevelStore.clear()
         }
