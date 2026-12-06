@@ -99,6 +99,6 @@ struct PendingRecordingOwnershipTests {
         #expect(!recorder.hasFailedTranscription)
         let retainedAudio = try savedAudio(in: saved.directory)
         #expect(FileManager.default.fileExists(atPath: retainedAudio.path))
-        #expect(!recorder.isProcessing)
+        #expect(recorder.retryingTranscriptionID == nil)
     }
 }

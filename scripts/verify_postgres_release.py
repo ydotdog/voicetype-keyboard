@@ -287,7 +287,8 @@ def verify(database_name: str) -> None:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(lambda _: notify_refund(), range(2)))
             check(all(result.status_code == 200 for result in results), "Concurrent refund notification failed.")
-            check(balance(client, refund_headers) == -50_000, "Refund did not reverse the original grant exactly once.")
+            # A refund takes back only what is still unspent, so the balance stops at zero.
+            check(balance(client, refund_headers) == 0, "Refund did not take back the unspent credit exactly once.")
             current_event = refund_event(transaction, "REFUND_REVERSED", 2000)
             check(notify_refund().status_code == 200, "Refund reversal failed.")
             check(balance(client, refund_headers) == 940_000, "Refund reversal amount is incorrect.")

@@ -1,5 +1,5 @@
 """Release packaging checks. Runtime regressions live in VoiceTypeTests and
-in test_recording_bridge_runtime.py; avoid asserting exact Swift UI code shapes.
+in test_shared_transcript_store_runtime.py; avoid asserting exact Swift UI code shapes.
 """
 import json
 import plistlib
@@ -13,14 +13,16 @@ def plist(path):
         return plistlib.load(stream)
 
 
-def test_app_and_extensions_share_versions_and_only_needed_background_mode():
+def test_app_and_keyboard_share_versions_and_the_app_does_not_run_in_the_background():
     app = plist('VoiceType/Info.plist')
     keyboard = plist('VoiceTypeKeyboard/Info.plist')
-    activity = plist('VoiceTypeLiveActivity/Info.plist')
     for key in ('CFBundleShortVersionString', 'CFBundleVersion'):
-        assert app[key] == keyboard[key] == activity[key]
-    assert app['UIBackgroundModes'] == ['audio']
-    assert app['NSSupportsLiveActivities'] is True
+        assert app[key] == keyboard[key]
+    # The keyboard records by itself, so the app keeps no microphone open behind
+    # other apps and shows no Live Activity.
+    assert 'UIBackgroundModes' not in app
+    assert 'NSSupportsLiveActivities' not in app
+    assert not (ROOT / 'VoiceTypeLiveActivity').exists()
     assert 'microphone' in app['NSMicrophoneUsageDescription'].lower()
     assert not app.get('NSAppTransportSecurity', {}).get('NSAllowsArbitraryLoads', False)
 
@@ -60,3 +62,15 @@ def test_privacy_manifests_do_not_declare_tracking():
         assert manifest['NSPrivacyTracking'] is False
         for api in manifest.get('NSPrivacyAccessedAPITypes', []):
             assert api['NSPrivacyAccessedAPITypeReasons']
+
+
+def test_resizable_ipad_declares_all_multitasking_orientations():
+    app = plist('VoiceType/Info.plist')
+    if not app.get('UIRequiresFullScreen', False):
+        orientations = app.get('UISupportedInterfaceOrientations~ipad', app['UISupportedInterfaceOrientations'])
+        assert set(orientations) == {
+            'UIInterfaceOrientationPortrait',
+            'UIInterfaceOrientationPortraitUpsideDown',
+            'UIInterfaceOrientationLandscapeLeft',
+            'UIInterfaceOrientationLandscapeRight',
+        }

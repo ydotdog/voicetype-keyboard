@@ -10,43 +10,55 @@ struct DashboardView: View {
     @StateObject private var recorder = RecordingController()
     @StateObject private var store = StoreKitService()
     @State private var selectedTab: VoiceTypeTab = .home
-    @State private var isKeyboardSetupPresented = false
+    @StateObject private var onboarding = OnboardingCoordinator()
     @State private var transcriptHistory = SharedTranscriptStore.history
     @State private var toastMessage: String?
     @State private var toastDismissID = UUID()
 
     var body: some View {
-        NavigationStack {
+        Group {
             ZStack(alignment: .bottom) {
                 AppTheme.background.ignoresSafeArea()
 
-                if isKeyboardSetupPresented {
-                    KeyboardSetupScreen {
-                        withAnimation(.snappy) { isKeyboardSetupPresented = false }
-                    }
-                } else if account.isSignedIn {
-                    signedInContent
-                } else {
-                    SignInScreen {
-                        isKeyboardSetupPresented = true
-                    }
+                if !account.isSignedIn {
+                    SignInScreen()
                         .environmentObject(account)
-                }
-
-                if let toastMessage {
-                    ToastView(message: toastMessage)
-                        .padding(.bottom, account.isSignedIn ? 92 : 26)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if onboarding.presentation == .firstRun {
+                    OnboardingFlowView(onboarding: onboarding, account: account, store: store, recorder: recorder)
+                        .transition(.opacity)
+                } else {
+                    signedInContent
+                        .transition(.opacity)
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .animation(.snappy, value: onboarding.presentation == .firstRun)
+            .sheet(isPresented: isChecklistPresented) {
+                SetupChecklistView(
+                    snapshot: onboarding.snapshot,
+                    balanceText: account.balanceText,
+                    allowMicrophone: { Task { await recorder.requestMicrophoneAccess() } },
+                    addCredit: {
+                        onboarding.finish()
+                        selectedTab = .credit
+                    },
+                    close: onboarding.finish
+                )
+            }
+            // Before the first frame, so someone who left the guide half way
+            // comes back to it rather than to a flash of the tabs.
+            .onAppear {
+                guard account.isSignedIn else { return }
+                syncOnboarding()
+                onboarding.sessionBegan(userID: account.userID, justSignedIn: false)
+            }
+            // The tabs show the toast themselves, inside each tab's safe area.
+            .toast(showsTabs ? nil : toastMessage, bottomPadding: 26)
             .task {
                 await initialLoad()
             }
-            .onChange(of: appState.keyboardMicRequestID, initial: true) { _, requestID in
+            .onChange(of: appState.homeRequestID, initial: true) { _, requestID in
                 guard requestID != nil else { return }
-                // A repeated URL must not cancel an in-flight permission prompt.
-                Task { await handleKeyboardMicRequest(navigateToHome: true) }
+                showHome()
             }
             .task(id: appState.keyboardSetupRequestID) {
                 handleKeyboardSetupRequest()
@@ -56,23 +68,30 @@ struct DashboardView: View {
                 recorder.cancel(discardFailed: account.shouldDiscardPendingRecording)
                 recorder.reconcileFailedTranscription(account: account)
                 recorder.refreshLatest()
-                KeyboardAutoInsertStore.clear()
                 transcriptHistory = []
                 selectedTab = .home
-                isKeyboardSetupPresented = false
                 if account.isSignedIn {
-                    Task {
-                        await handleKeyboardMicRequest()
-                        await signedInLoad()
-                    }
+                    syncOnboarding()
+                    onboarding.sessionBegan(userID: account.userID, justSignedIn: true)
+                    Task { await signedInLoad() }
+                } else {
+                    onboarding.sessionEnded()
                 }
             }
+            .onChange(of: recorder.microphoneAccess) { _, _ in syncOnboarding() }
+            .onChange(of: account.balanceUSDMicros) { _, _ in syncOnboarding() }
+            .onChange(of: account.hasLoadedBalance) { _, _ in syncOnboarding() }
+            .onChange(of: transcriptHistory.count) { _, _ in syncOnboarding() }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
+                recorder.refreshMicrophoneAccess()
+                // Coming back from Settings: the keyboard may be on now.
+                syncOnboarding()
                 Task {
-                    await handleKeyboardMicRequest()
                     await account.refresh()
                     await store.syncUnfinishedTransactions(account: account)
+                    // Picks up clips the keyboard recorded and could not finish.
+                    recorder.reconcileFailedTranscription(account: account)
                     recorder.refreshLatest()
                     refreshHistory()
                 }
@@ -89,49 +108,64 @@ struct DashboardView: View {
         }
     }
 
-    @ViewBuilder
+    private var showsTabs: Bool {
+        account.isSignedIn && onboarding.presentation != .firstRun
+    }
+
+    private var isChecklistPresented: Binding<Bool> {
+        Binding(
+            get: { account.isSignedIn && onboarding.presentation == .checklist },
+            set: { if !$0, onboarding.presentation == .checklist { onboarding.finish() } }
+        )
+    }
+
+    private func syncOnboarding() {
+        onboarding.refresh(
+            microphone: recorder.microphoneAccess,
+            hasLoadedBalance: account.hasLoadedBalance,
+            balanceUSDMicros: account.balanceUSDMicros
+        )
+    }
+
     private var signedInContent: some View {
-            ScrollView {
-                Group {
-                    switch selectedTab {
-                    case .home:
-                        HomeScreen(
-                            account: account,
-                            recorder: recorder
-                        )
-                    case .history:
-                        HistoryScreen(recorder: recorder, account: account, history: transcriptHistory, copy: copyTranscript, refresh: refreshHistory)
-                    case .credit:
+        VoiceTypeTabs(selection: $selectedTab) { tab in
+            Group {
+                switch tab {
+                case .home:
+                    TabPage(maxWidth: PageWidth.wide) {
+                        HomeScreen(account: account, recorder: recorder,
+                                   needsKeyboardSetup: onboarding.isKeyboardUnconfirmed) {
+                            onboarding.showChecklist()
+                        }
+                    }
+                case .history:
+                    TabPage {
+                        HistoryScreen(recorder: recorder, account: account, history: transcriptHistory,
+                                      copy: copyTranscript, refresh: refreshHistory)
+                    }
+                case .credit:
+                    TabPage(maxWidth: PageWidth.wide) {
                         CreditScreen(store: store, account: account)
                             .task {
                                 guard store.products.isEmpty, !store.isLoading else { return }
                                 await store.loadProducts()
                             }
-                    case .settings:
-                        SettingsScreen(
-                            account: account,
-                            store: store,
-                            openKeyboardSetup: {
-                                withAnimation(.snappy) {
-                                    isKeyboardSetupPresented = true
-                                }
-                            }
-                        )
+                    }
+                case .settings:
+                    SettingsScreen(account: account, store: store) {
+                        onboarding.showChecklist()
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 18)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
             }
+            .background(AppTheme.background)
             .refreshable {
                 await account.refresh()
                 refreshHistory()
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VoiceTypeTabBar(selection: $selectedTab)
-            }
+            // Inside the tab, so the toast clears the tab bar wherever the
+            // system puts it: along the bottom, or along a side on iPhone Duo.
+            .toast(toastMessage, bottomPadding: 16)
+        }
     }
 
     private func initialLoad() async {
@@ -154,6 +188,7 @@ struct DashboardView: View {
         await store.syncUnfinishedTransactions(account: account)
         recorder.refreshLatest()
         refreshHistory()
+        await TranscriptionModelCatalogStore.refresh()
     }
 
     private func refreshHistory() {
@@ -162,46 +197,26 @@ struct DashboardView: View {
 
     private func copyTranscript(_ snapshot: TranscriptSnapshot) {
         guard !snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        UIPasteboard.general.string = snapshot.text
+        TranscriptPasteboard.copy(snapshot.text)
         showToast("Copied")
     }
 
-    private func handleKeyboardMicRequest(navigateToHome: Bool = false) async {
-        if navigateToHome {
-            account.errorMessage = nil
-            withAnimation(.snappy) {
-                selectedTab = .home
-                isKeyboardSetupPresented = false
-            }
+    private func showHome() {
+        account.errorMessage = nil
+        withAnimation(.snappy) {
+            selectedTab = .home
         }
-        let outcome = await KeyboardMicActivation.continuePendingRequest(
-            appState: appState, account: account, recorder: recorder,
-            isAppActive: scenePhase == .active
-        )
-        switch outcome {
-        case .none, .failed:
-            break // RecordingController exposes any actionable error on Home.
-        case .needsSignIn:
-            showToast("Sign in to turn on keyboard mic")
-        case .ready:
-            showToast("Microphone is on. Return to your app.")
-        case .recording:
-            showToast("VoiceType is recording from the keyboard.")
-        case .transcribing:
-            showToast("VoiceType is finishing your clip.")
-        case .busy:
-            showToast("Finish the current recording first")
-        }
+        if onboarding.presentation == .checklist { onboarding.finish() }
     }
 
     private func handleKeyboardSetupRequest() {
         guard appState.keyboardSetupRequestID != nil else { return }
         account.errorMessage = nil
-
-        withAnimation(.snappy) {
-            selectedTab = .settings
-            isKeyboardSetupPresented = true
-        }
+        // Signed out, the sign-in screen comes first and the guide follows it.
+        // In the middle of the guide, the guide is already the answer.
+        guard account.isSignedIn, onboarding.presentation == nil else { return }
+        syncOnboarding()
+        onboarding.showChecklist()
     }
 
     private func showToast(_ message: String) {
@@ -249,121 +264,109 @@ enum VoiceTypeTab: String, CaseIterable, Identifiable {
     }
 }
 
-struct VoiceTypeTabBar: View {
+/// System navigation owns safe areas, accessibility and Liquid Glass appearance.
+struct VoiceTypeTabs<Content: View>: View {
     @Binding var selection: VoiceTypeTab
+    @ViewBuilder var content: (VoiceTypeTab) -> Content
 
     var body: some View {
-        HStack(spacing: 0) {
+        TabView(selection: $selection) {
             ForEach(VoiceTypeTab.allCases) { tab in
-                Button {
-                    withAnimation(.snappy) {
-                        selection = tab
-                    }
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 21, weight: .medium))
-                            .symbolVariant(selection == tab ? .fill : .none)
-                        Text(tab.title)
-                            .font(.system(size: 10.5, weight: .semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .foregroundStyle(selection == tab ? AppTheme.accentDeep : AppTheme.secondary)
+                NavigationStack {
+                    content(tab)
+                        .navigationTitle(tab.title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar(tab == .settings ? .visible : .hidden, for: .navigationBar)
                 }
-                .buttonStyle(PlainHapticButtonStyle())
+                    .tabItem { Label(tab.title, systemImage: tab.icon) }
+                    .tag(tab)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 9)
-        .padding(.bottom, 8)
-        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .bottom)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(AppTheme.borderSoft)
-                .frame(height: 1)
-        }
+        .tint(AppTheme.accentDeep)
     }
 }
 
-private struct SignInScreen: View {
+struct SignInScreen: View {
     @EnvironmentObject private var account: AccountStore
-    @Environment(\.colorScheme) private var colorScheme
-    let openKeyboardSetup: () -> Void
+    /// Draws the hero at this one moment. For still pictures.
+    var heroTime: Double?
 
     var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 0) {
-            VoiceTypeLogo()
-                .padding(.top, 62)
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    VoiceTypeLogo()
+                        .fixedSize()
+                        .padding(.top, 14)
 
-            Spacer(minLength: 70)
+                    Spacer(minLength: 18)
 
-            VStack(alignment: .leading, spacing: 16) {
-                KickerText(text: "Speech to text · paid by use")
+                    DemoClock(period: VoiceHero.period, fixedTime: heroTime, stillTime: VoiceHero.stillTime) { time in
+                        VoiceHero(time: time)
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel("You talk, VoiceType types it.")
 
-                VStack(alignment: .leading, spacing: -3) {
-                    Text("Voice,")
-                        .font(AppTheme.serif(58, weight: .regular))
-                        .foregroundStyle(AppTheme.ink)
-                    Text("set in type.")
-                        .font(AppTheme.serif(52, weight: .regular))
-                        .italic()
-                        .foregroundStyle(AppTheme.accentDeep)
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
+                    Spacer(minLength: 22)
 
-                Text("Dictate anywhere. Your words come back as clean, copy-ready text, and your credit never expires.")
-                    .font(.system(size: 16.5, weight: .regular))
-                    .lineSpacing(5)
-                    .foregroundStyle(AppTheme.inkSoft)
+                    VStack(spacing: -3) {
+                        Text("Voice,")
+                            .font(AppTheme.serif(54, weight: .regular))
+                            .foregroundStyle(Stage.cream)
+                        Text("set in type.")
+                            .font(AppTheme.serif(50, weight: .regular))
+                            .italic()
+                            .foregroundStyle(Stage.amber)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+
+                    Spacer(minLength: 22)
+
+                    VStack(spacing: 14) {
+                        AppleSignInControl(style: .white) {
+                            account.errorMessage = nil
+                        } onCompletion: { result in
+                            Task { await handle(result) }
+                        }
+                        .frame(height: 56)
+                        .clipShape(Capsule())
+                        .disabled(account.isLoading)
+
+                        if account.isLoading {
+                            ProgressView()
+                                .tint(Stage.cream)
+                        }
+
+                        Text("Pay as you go · No subscription")
+                            .font(.footnote)
+                            .foregroundStyle(Stage.creamSoft)
+
+                        if let error = account.errorMessage {
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(Stage.live)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.trailing, 18)
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
+                // At least as tall as the window, so the gaps above share the
+                // spare height: a tall window keeps them at full size, and the
+                // closed iPhone Duo tightens them before the page has to scroll.
+                .frame(maxWidth: 520, minHeight: proxy.size.height, alignment: .top)
+                .frame(maxWidth: .infinity)
             }
-
-            Spacer(minLength: 84)
-
-            VStack(spacing: 12) {
-                AppleSignInControl(style: colorScheme == .dark ? .white : .black) {
-                    account.errorMessage = nil
-                } onCompletion: { result in
-                    Task { await handle(result) }
-                }
-                .frame(height: 56)
-                .id(colorScheme)
-                .disabled(account.isLoading)
-
-                if account.isLoading {
-                    ProgressView("Signing in…")
-                        .font(.footnote)
-                }
-
-                Text("No subscription. Buy credit only when you want it.")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(AppTheme.secondary)
-                    .frame(maxWidth: .infinity)
-                    .multilineTextAlignment(.center)
-
-                if let error = account.errorMessage {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.coral)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Button("How to set up and use the keyboard", action: openKeyboardSetup)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(AppTheme.accentDeep)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .buttonStyle(PlainHapticButtonStyle())
-            }
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .padding(.horizontal, 24)
-        .padding(.bottom, 32)
-        .frame(maxWidth: 560, alignment: .topLeading)
-        .frame(maxWidth: .infinity)
-        }
-        .background(AppTheme.background.ignoresSafeArea())
+        .background(StageBackground())
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
     }
 
     private func handle(_ result: Result<ASAuthorization, Error>) async {
@@ -423,6 +426,8 @@ private struct SignInScreen: View {
     }
 }
 
+/// A vertical gap that takes its preferred height when there is room and gives
+/// height back, down to its minimum, before the page has to scroll.
 private struct AppleSignInControl: UIViewRepresentable {
     let style: ASAuthorizationAppleIDButton.Style
     let onRequest: () -> Void
@@ -434,7 +439,7 @@ private struct AppleSignInControl: UIViewRepresentable {
 
     func makeUIView(context: Context) -> ASAuthorizationAppleIDButton {
         let button = ASAuthorizationAppleIDButton(type: .signIn, style: style)
-        button.cornerRadius = 12
+        button.cornerRadius = 28
         context.coordinator.signInButton = button
         button.addTarget(context.coordinator, action: #selector(Coordinator.startSignIn), for: .touchUpInside)
         return button
@@ -499,78 +504,180 @@ private struct AppleSignInControl: UIViewRepresentable {
 struct HomeScreen: View {
     @ObservedObject var account: AccountStore
     @ObservedObject var recorder: RecordingController
+    var needsKeyboardSetup = false
+    let openSetup: () -> Void
+
+    var body: some View {
+        HomeContent(
+            microphone: recorder.microphoneAccess,
+            needsKeyboardSetup: needsKeyboardSetup,
+            errorMessage: account.errorMessage,
+            transcriptionUserID: account.userID,
+            allowMicrophone: {
+                Task { await recorder.requestMicrophoneAccess() }
+            },
+            openSetup: openSetup
+        )
+        .onAppear { recorder.refreshMicrophoneAccess() }
+    }
+}
+
+/// The primary control precedes every changing status/error view.
+struct HomeContent: View {
+    let microphone: MicrophoneAccess
+    /// The microphone is allowed but VoiceType is not among the keyboards,
+    /// so "ready" would be untrue.
+    var needsKeyboardSetup = false
+    let errorMessage: String?
+    /// The account whose transcription mode and model Home shows and changes.
+    var transcriptionUserID: String?
+    let allowMicrophone: () -> Void
+    let openSetup: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             VoiceTypeLogo()
                 .frame(height: 44, alignment: .leading)
 
-            if account.balanceUSDMicros < 0 {
-                BalanceAdjustmentNotice()
-            }
-
-            VStack(spacing: 12) {
-                if recorder.isKeyboardSessionActive {
-                    KeyboardMicStatusCard(recorder: recorder)
-                    Button {
-                        Task { await recorder.finishKeyboardSession() }
-                    } label: {
-                        Label(recorder.isKeyboardRecording ? "Finish clip & turn off mic" : "Turn off keyboard mic", systemImage: "mic.slash.fill")
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                    }
-                    .buttonStyle(GhostButtonStyle())
-                } else {
-                    Button {
-                        Task { await recorder.startKeyboardReady(account: account) }
-                    } label: {
-                        HStack(spacing: 18) {
-                            CircleIcon(systemName: "mic.fill", foreground: AppTheme.ink, background: AppTheme.accent)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Turn on keyboard mic")
-                                    .font(AppTheme.serif(22, weight: .medium))
-                                Text("Keep VoiceType ready in other apps")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(AppTheme.surface.opacity(0.72))
-                            }
-                            Spacer()
-                        }
-                        .foregroundStyle(AppTheme.surface)
-                        .padding(16)
-                    }
-                    .buttonStyle(InkButtonStyle())
-                    .disabled(recorder.isStarting || recorder.isProcessing || recorder.isRecording)
+            // What the keyboard needs leads; the settings and notes follow
+            // below it, or beside it once the window is wide enough.
+            PageColumns {
+                HomeHero(state: heroState, action: primaryAction)
+            } secondary: {
+                if let transcriptionUserID, !transcriptionUserID.isEmpty {
+                    TranscriptionQuickSettings(userID: transcriptionUserID)
+                        .id(transcriptionUserID)
                 }
 
-                if recorder.isStarting {
-                    ProgressView("Turning on microphone…")
+                if let errorMessage {
+                    Text(errorMessage)
                         .font(.footnote)
+                        .foregroundStyle(AppTheme.coral)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        }
+    }
 
-                Text("While enabled, your microphone stays active in the background. Only clips you record from the keyboard are sent for transcription.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+    private var heroState: HomeHero.State {
+        switch microphone {
+        case .undetermined: .needsMicrophone
+        case .denied: .microphoneOff
+        case .granted: needsKeyboardSetup ? .needsKeyboard : .ready
+        }
+    }
 
+    private func primaryAction() {
+        switch microphone {
+        case .undetermined: allowMicrophone()
+        case .denied:
+            SystemSettings.open()
+        case .granted: openSetup()
+        }
+    }
+}
+
+/// The card Home leads with: whether the keyboard can type for you, and the
+/// one thing to do when it can't. It keeps the stage's colours in light and
+/// dark appearance.
+struct HomeHero: View {
+    enum State {
+        case ready
+        case needsMicrophone
+        case microphoneOff
+        case needsKeyboard
+    }
+
+    let state: State
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(state == .ready ? Stage.amber : Stage.live)
+                        .frame(width: 7, height: 7)
+                    Text(state == .ready ? "KEYBOARD ON" : "ONE STEP LEFT")
+                        .font(.system(size: 11, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundStyle(Stage.creamSoft)
+                }
+                Spacer()
+                if state == .ready {
+                    Button("Setup", action: action)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Stage.cream)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 34)
+                        .background(Color.white.opacity(0.1), in: Capsule())
+                        .contentShape(Rectangle().inset(by: -6))
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.primaryAction")
+                }
             }
 
-            RecordingLimitPicker(
-                selection: $recorder.durationLimit,
-                isDisabled: recorder.isStarting || recorder.isProcessing
-            )
-
-            if recorder.isProcessing && !recorder.isKeyboardTranscribing {
-                ProcessingRow()
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(AppTheme.serif(38, weight: .regular))
+                    .foregroundStyle(Stage.cream)
+                    .minimumScaleFactor(0.7)
+                    .lineLimit(2)
+                if state == .ready {
+                    Text("Tap \(Image(systemName: "globe")) on any keyboard, then the mic.")
+                        .font(.subheadline)
+                        .foregroundStyle(Stage.creamSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .padding(.top, 34)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("home.microphoneStatus")
 
-            if let error = recorder.errorMessage ?? account.errorMessage {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.coral)
-                    .fixedSize(horizontal: false, vertical: true)
+            if state == .ready {
+                TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion)) { context in
+                    WaveBars(count: 34, time: context.date.timeIntervalSinceReferenceDate * 0.45, amplitude: 0.9,
+                             color: Stage.amber.opacity(0.85), barWidth: 3, spacing: 5, maxHeight: 34, minHeight: 4)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
+                .padding(.top, 26)
+                .accessibilityHidden(true)
+            } else {
+                Button(actionTitle, action: action)
+                    .buttonStyle(StagePrimaryButtonStyle())
+                    .padding(.top, 26)
+                    .accessibilityIdentifier("home.primaryAction")
             }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            ZStack {
+                LinearGradient(colors: [Stage.top, Stage.bottom], startPoint: .top, endPoint: .bottom)
+                RadialGradient(colors: [Stage.amber.opacity(0.2), .clear],
+                               center: .topTrailing, startRadius: 0, endRadius: 280)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+    }
 
+    private var title: String {
+        switch state {
+        case .ready: "Ready"
+        case .needsMicrophone: "Allow the microphone"
+        case .microphoneOff: "Microphone is off"
+        case .needsKeyboard: "Turn on the keyboard"
+        }
+    }
+
+    private var actionTitle: String {
+        switch state {
+        case .ready: "Setup"
+        case .needsMicrophone: "Allow Microphone"
+        case .microphoneOff: "Open Settings"
+        case .needsKeyboard: "Finish Setup"
         }
     }
 }
@@ -589,62 +696,12 @@ private struct BalanceBlock: View {
                 .minimumScaleFactor(0.42)
                 .frame(maxWidth: .infinity)
 
-            Text("Credit never expires")
+            Text("Never expires")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(AppTheme.secondary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
-    }
-}
-
-private struct BalanceAdjustmentNotice: View {
-    var body: some View {
-        Text("Your balance is below zero after a credit adjustment. Add enough credit to bring it above zero before transcribing. VoiceType never charges you automatically.")
-            .font(.footnote)
-            .foregroundStyle(AppTheme.coral)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct KeyboardMicStatusCard: View {
-    @ObservedObject var recorder: RecordingController
-
-    var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(recorder.isKeyboardRecording ? AppTheme.coral : AppTheme.accent)
-                    .frame(width: 8, height: 8)
-                KickerText(
-                    text: recorder.isKeyboardRecording ? "Recording clip" : recorder.isKeyboardTranscribing ? "Transcribing" : "Keyboard mic on",
-                    color: recorder.isKeyboardRecording || recorder.isKeyboardTranscribing ? AppTheme.coral : AppTheme.accentDeep
-                )
-                Spacer()
-                Text(RecorderPanel.format(recorder.elapsedSeconds))
-                    .font(AppTheme.serif(24, weight: .regular))
-                    .foregroundStyle(AppTheme.ink)
-                    .monospacedDigit()
-            }
-
-            if recorder.isKeyboardTranscribing {
-                ProgressView()
-                    .tint(AppTheme.accentDeep)
-                    .frame(maxWidth: .infinity, minHeight: 32)
-                    .accessibilityLabel("Transcribing audio")
-            } else if recorder.isKeyboardRecording {
-                LiveWaveform(sessionID: RecordingBridgeStore.state.sessionID, dense: true)
-                    .frame(height: 36)
-            } else {
-                Text("Open a text field in another app and select VoiceType with the globe key. Tap the microphone icon to start a clip and the waveform to finish. The microphone stays active until this session ends or you turn it off.")
-                    .font(.system(size: 14, weight: .medium))
-                    .lineSpacing(4)
-                    .foregroundStyle(AppTheme.inkSoft)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .panelStyle()
     }
 }
 
@@ -662,6 +719,7 @@ private struct HistoryScreen: View {
             failedTranscriptions: recorder.failedTranscriptions,
             retryingTranscriptionID: recorder.retryingTranscriptionID,
             retryErrorMessage: recorder.retryErrorMessage,
+            retryPartialTranscript: recorder.retryPartialTranscript,
             isSignedIn: account.isSignedIn,
             copy: copy,
             retry: { id in
@@ -681,6 +739,8 @@ struct HistoryContent: View {
     let failedTranscriptions: [FailedTranscriptionSnapshot]
     let retryingTranscriptionID: UUID?
     let retryErrorMessage: String?
+    /// Text heard so far in the recording being retried.
+    var retryPartialTranscript = ""
     let isSignedIn: Bool
     let copy: (TranscriptSnapshot) -> Void
     let retry: (UUID) -> Void
@@ -689,7 +749,7 @@ struct HistoryContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            ScreenTitle(kicker: "Transcripts", title: "History")
+            ScreenTitle(title: "History")
 
             if let retryErrorMessage {
                 Text(retryErrorMessage)
@@ -701,8 +761,7 @@ struct HistoryContent: View {
             if history.isEmpty && failedTranscriptions.isEmpty {
                 EmptyStateCard(
                     systemName: "clock",
-                    title: "Nothing here yet",
-                    detail: "Your transcripts and recordings saved for retry will appear here."
+                    title: "Nothing here yet"
                 )
             } else {
                 VStack(alignment: .leading, spacing: 20) {
@@ -717,11 +776,16 @@ struct HistoryContent: View {
                                 ForEach(group.items, id: \.id) { item in
                                     switch item {
                                     case .transcript(let snapshot):
-                                        HistoryRow(snapshot: snapshot, copy: { copy(snapshot) }, edit: edit.map { action in { action(snapshot) } })
+                                        HistoryRow(
+                                            snapshot: snapshot,
+                                            copy: { copy(snapshot) },
+                                            edit: edit.map { action in { action(snapshot) } }
+                                        )
                                     case .failed(let snapshot):
                                         FailedTranscriptionHistoryRow(
                                             snapshot: snapshot,
                                             isRetrying: retryingTranscriptionID == snapshot.id,
+                                            partialTranscript: retryingTranscriptionID == snapshot.id ? retryPartialTranscript : "",
                                             canRetry: isSignedIn && retryingTranscriptionID == nil,
                                             retry: { retry(snapshot.id) },
                                             delete: { delete(snapshot.id) }
@@ -795,6 +859,7 @@ private enum HistoryEntry: Identifiable {
 private struct FailedTranscriptionHistoryRow: View {
     let snapshot: FailedTranscriptionSnapshot
     let isRetrying: Bool
+    var partialTranscript = ""
     let canRetry: Bool
     let retry: () -> Void
     let delete: () -> Void
@@ -811,6 +876,10 @@ private struct FailedTranscriptionHistoryRow: View {
                 .foregroundStyle(AppTheme.inkSoft)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if isRetrying, !partialTranscript.isEmpty {
+                PartialTranscriptPreview(text: partialTranscript, lineLimit: 3)
+            }
+
             HStack(spacing: 10) {
                 Button(action: retry) {
                     HStack(spacing: 7) {
@@ -825,7 +894,7 @@ private struct FailedTranscriptionHistoryRow: View {
                     .font(.system(size: 13, weight: .semibold))
                     .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .buttonStyle(GhostButtonStyle())
+                .modifier(SecondaryControlStyle())
                 .disabled(!canRetry)
                 .opacity(canRetry || isRetrying ? 1 : 0.5)
                 .accessibilityLabel(isRetrying ? "Retrying transcription" : "Retry transcription")
@@ -854,50 +923,148 @@ private struct FailedTranscriptionHistoryRow: View {
     }
 }
 
+/// The newest words of a transcript still in progress. Saved corrections are
+/// applied only to the final text, so a word may change when it finishes.
+private struct PartialTranscriptPreview: View {
+    let text: String
+    let lineLimit: Int
+
+    var body: some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(AppTheme.ink)
+            .lineLimit(lineLimit)
+            .truncationMode(.head)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel("Heard so far")
+            .accessibilityValue(text)
+    }
+}
+
+enum HistoryDisplay {
+    static let previewLineLimit = 2
+}
+
 private struct HistoryRow: View {
     let snapshot: TranscriptSnapshot
     let copy: () -> Void
     var edit: (() -> Void)? = nil
+    @State private var isExpanded = false
+    @State private var previewHeight: CGFloat = 0
+    @State private var fullHeight: CGFloat = 0
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    // Measured, not guessed from character counts: CJK and Latin text wrap
+    // at very different lengths.
+    private var isTruncated: Bool { fullHeight > previewHeight + 1 }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(snapshot.text)
-                    .font(AppTheme.serif(17, weight: .regular))
-                    .lineSpacing(3)
-                    .foregroundStyle(AppTheme.ink)
-                    .lineLimit(2)
-
-                HStack(spacing: 6) {
-                    Text(Self.timeFormatter.string(from: snapshot.createdAt))
-                    if let charge = snapshot.chargeText, !charge.isEmpty {
-                        Text("·")
-                        Text(charge)
+        Group {
+            if isExpanded {
+                // Full text gets the whole card width; the actions move below it.
+                VStack(alignment: .leading, spacing: 8) {
+                    transcriptText
+                        .fixedSize(horizontal: false, vertical: true)
+                    expandButton
+                    HStack(alignment: .center, spacing: 10) {
+                        metadata
+                        Spacer(minLength: 8)
+                        actions
                     }
                 }
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(AppTheme.secondary)
-            }
-
-            Spacer()
-
-            if let edit {
-                Button(action: edit) {
-                    Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+            } else if horizontalSizeClass == .compact {
+                // On a phone the actions beside the text would leave it a
+                // dozen characters a line. The text takes the width instead.
+                VStack(alignment: .leading, spacing: 6) {
+                    preview
+                    if isTruncated {
+                        expandButton
+                    }
+                    HStack(alignment: .center, spacing: 10) {
+                        metadata
+                        Spacer(minLength: 8)
+                        actions
+                    }
                 }
-                .buttonStyle(GhostButtonStyle())
-                .accessibilityLabel("Edit transcript and teach a spelling")
+            } else {
+                HStack(alignment: .center, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        preview
+                        metadata
+                        if isTruncated {
+                            expandButton
+                        }
+                    }
+                    actions
+                }
             }
-            Button(action: copy) {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(GhostButtonStyle())
-            .accessibilityLabel("Copy transcript")
         }
         .padding(.vertical, 14)
+    }
+
+    /// The first lines of the text, measured against all of it to tell
+    /// whether there is more to show.
+    private var preview: some View {
+        transcriptText
+            .lineLimit(HistoryDisplay.previewLineLimit)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { previewHeight = $0 }
+            .background(alignment: .topLeading) {
+                transcriptText
+                    .fixedSize(horizontal: false, vertical: true)
+                    .hidden()
+                    .accessibilityHidden(true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+            }
+    }
+
+    private var transcriptText: some View {
+        Text(snapshot.text)
+            .font(AppTheme.serif(17, weight: .regular))
+            .lineSpacing(3)
+            .foregroundStyle(AppTheme.ink)
+            .textSelection(.enabled)
+    }
+
+    private var metadata: some View {
+        HStack(spacing: 6) {
+            Text(Self.timeFormatter.string(from: snapshot.createdAt))
+            if let charge = snapshot.chargeText, !charge.isEmpty {
+                Text("·")
+                Text(charge)
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(AppTheme.secondary)
+    }
+
+    private var expandButton: some View {
+        Button(isExpanded ? "Show less" : "Show full text") {
+            withAnimation(.easeInOut(duration: 0.18)) { isExpanded.toggle() }
+        }
+        .font(.system(size: 12.5, weight: .semibold))
+        .foregroundStyle(AppTheme.ink)
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("history.row.expand")
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        if let edit {
+            Button(action: edit) {
+                Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+            }
+            .modifier(SecondaryControlStyle())
+            .accessibilityLabel("Edit transcript and teach a spelling")
+        }
+        Button(action: copy) {
+            Image(systemName: "doc.on.doc")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .modifier(SecondaryControlStyle())
+        .accessibilityLabel("Copy transcript")
     }
 
     private static let timeFormatter: DateFormatter = {
@@ -913,54 +1080,30 @@ struct CreditScreen: View {
     @ObservedObject var account: AccountStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        // The balance leads; the packs follow below it, or beside it once the
+        // window is wide enough.
+        PageColumns(spacing: 18) {
             BalanceBlock(balanceText: account.balanceText)
 
-            ScreenTitle(
-                kicker: "Pay as you go",
-                title: "Add credit",
-                detail: "Buy once, use whenever. Each clip is billed against your credit balance and your credit never expires."
-            )
-
-            if account.balanceUSDMicros < 0 {
-                BalanceAdjustmentNotice()
-            }
-
-            VStack(spacing: 12) {
-                ForEach(FallbackCreditPack.all) { pack in
-                    CreditPackCard(pack: pack, product: store.product(for: pack.id)) {
-                        Task { await store.purchase(productID: pack.id, account: account) }
-                    }
-                    .disabled(store.isLoading || store.product(for: pack.id) == nil || account.isLoading)
-                }
-            }
+            ScreenTitle(title: "Add credit")
+        } secondary: {
+            CreditPackPicker(store: store, account: account)
 
             if store.isLoading {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .tint(AppTheme.accentDeep)
-                    Text("Connecting to the App Store…")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(AppTheme.inkSoft)
-                    Spacer()
-                }
-                .padding(14)
-                .background(AppTheme.surface2.opacity(0.6))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            Button {
-                Task { await store.loadProducts() }
-            } label: {
-                Label(store.products.isEmpty ? "Reload credit packs" : "Refresh credit packs", systemImage: "arrow.clockwise")
+                ProgressView()
+                    .tint(AppTheme.accentDeep)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .contentShape(Rectangle())
+            } else if store.products.isEmpty {
+                Button {
+                    Task { await store.loadProducts() }
+                } label: {
+                    Label("Reload", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .contentShape(Rectangle())
+                }
+                .modifier(SecondaryControlStyle())
             }
-            .buttonStyle(GhostButtonStyle())
-            .disabled(store.isLoading)
-
-            LedgerNoteCard()
 
             if let message = store.statusMessage {
                 Text(message)
@@ -979,33 +1122,74 @@ struct CreditScreen: View {
     }
 }
 
+/// The packs and the button that buys the picked one. Tapping a pack only
+/// selects it.
+struct CreditPackPicker: View {
+    @ObservedObject var store: StoreKitService
+    @ObservedObject var account: AccountStore
+    @State private var selectedPackID: String
+
+    init(store: StoreKitService, account: AccountStore, initialSelection: String = ProductIDs.medium) {
+        self.store = store
+        self.account = account
+        _selectedPackID = State(initialValue: initialSelection)
+    }
+
+    private var buyTitle: String {
+        guard let product = store.product(for: selectedPackID) else { return "Buy" }
+        return "Buy \(product.displayName) · \(product.displayPrice)"
+    }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 12) {
+                ForEach(FallbackCreditPack.all) { pack in
+                    CreditPackCard(
+                        pack: pack,
+                        product: store.product(for: pack.id),
+                        isSelected: pack.id == selectedPackID
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) { selectedPackID = pack.id }
+                    }
+                    .disabled(store.isLoading || account.isLoading)
+                }
+            }
+
+            Button {
+                Task { await store.purchase(productID: selectedPackID, account: account) }
+            } label: {
+                Text(buyTitle)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
+            }
+            .modifier(PrimaryControlStyle())
+            .disabled(store.isLoading || store.product(for: selectedPackID) == nil || account.isLoading)
+            .accessibilityIdentifier("credit.buy")
+        }
+    }
+}
+
 private struct FallbackCreditPack: Identifiable {
     let id: String
-    let displayPrice: String
     let displayName: String
-    let description: String
     let isPopular: Bool
 
     static let all = [
         FallbackCreditPack(
             id: ProductIDs.small,
-            displayPrice: "$0.99",
             displayName: "990,000 Credits",
-            description: "Starter pack for quick dictation",
             isPopular: false
         ),
         FallbackCreditPack(
             id: ProductIDs.medium,
-            displayPrice: "$4.99",
             displayName: "4,990,000 Credits",
-            description: "Best for regular dictation",
             isPopular: true
         ),
         FallbackCreditPack(
             id: ProductIDs.large,
-            displayPrice: "$19.99",
             displayName: "19,990,000 Credits",
-            description: "For longer or frequent dictation",
             isPopular: false
         )
     ]
@@ -1014,10 +1198,11 @@ private struct FallbackCreditPack: Identifiable {
 private struct CreditPackCard: View {
     let pack: FallbackCreditPack
     let product: Product?
-    let buy: () -> Void
+    let isSelected: Bool
+    let select: () -> Void
 
     var body: some View {
-        Button(action: buy) {
+        Button(action: select) {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
                     ViewThatFits(in: .horizontal) {
@@ -1033,33 +1218,30 @@ private struct CreditPackCard: View {
 
                     Text(product?.displayName ?? pack.displayName)
                         .font(.system(size: 13, weight: .semibold))
-                    Text(product?.description ?? pack.description)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(2)
+                        .opacity(0.8)
                 }
-                .foregroundStyle(pack.isPopular ? AppTheme.surface : AppTheme.ink)
+                .foregroundStyle(isSelected ? Color.white : AppTheme.ink)
 
                 Spacer()
 
-                Text(product == nil ? "—" : "Buy")
-                    .font(.system(size: 13, weight: .bold))
-                    .padding(.horizontal, 13)
-                    .frame(height: 34)
-                    .background(pack.isPopular ? AppTheme.surface.opacity(0.16) : AppTheme.surface2)
-                    .clipShape(Capsule())
-                    .foregroundStyle(pack.isPopular ? AppTheme.surface : AppTheme.accentDeep)
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 24, weight: .regular))
+                    .foregroundStyle(isSelected ? AppTheme.accent : AppTheme.secondary.opacity(0.6))
+                    .accessibilityHidden(true)
             }
             .padding(20)
             .frame(maxWidth: .infinity)
-            .background(pack.isPopular ? AppTheme.ink : AppTheme.surface)
+            .background(isSelected ? AppTheme.primaryControl : AppTheme.surface)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(pack.isPopular ? Color.clear : AppTheme.border, lineWidth: 1)
+                    .stroke(isSelected ? Color.clear : AppTheme.border, lineWidth: 1)
             }
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(PlainHapticButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("credit.pack.\(pack.id)")
     }
 
     private var priceLabel: some View {
@@ -1085,30 +1267,27 @@ private struct CreditPackCard: View {
     }
 }
 
-private struct LedgerNoteCard: View {
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "dollarsign.circle")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(AppTheme.accentDeep)
-                .padding(.top, 1)
-            Text("Every credit and debit is tied to your account, so users never share API quota or billing history.")
-                .font(.system(size: 13, weight: .medium))
-                .lineSpacing(3)
-                .foregroundStyle(AppTheme.inkSoft)
-        }
-        .padding(16)
-        .background(AppTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(AppTheme.border, lineWidth: 1)
-        }
-    }
-}
+struct SettingsScreen: View {
+    /// Support goes straight to the owner's inbox, with the versions a reply needs.
+    static let supportEmailURL: URL = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = "kyleqi@apeonwheels.com"
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "VoiceType support"),
+            URLQueryItem(name: "body", value: "\n\n—\nVoiceType \(version) (\(build)) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion) · \(UIDevice.current.model)"),
+        ]
+        return components.url ?? URL(string: "mailto:kyleqi@apeonwheels.com")!
+    }()
 
-private struct SettingsScreen: View {
-    @State private var isDictationPresented = false
+    private enum Sheet: String, Identifiable {
+        case dictation, model
+        var id: String { rawValue }
+    }
+
+    @State private var sheet: Sheet?
     @ObservedObject var account: AccountStore
     @ObservedObject var store: StoreKitService
     let openKeyboardSetup: () -> Void
@@ -1116,107 +1295,72 @@ private struct SettingsScreen: View {
     @State private var isConfirmingDelete = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ScreenTitle(kicker: "Account", title: "Settings")
-
-            AccountSummaryCard(account: account)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("PREFERENCES")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .tracking(1.2)
-                    .foregroundStyle(AppTheme.secondary)
-
-                VStack(spacing: 0) {
-                    SettingsRow(title: "Languages & vocabulary", detail: "Dictation", systemName: "character.bubble") {
-                        isDictationPresented = true
-                    }
-                    Divider().background(AppTheme.borderSoft)
-                    SettingsRow(title: "VoiceType keyboard", detail: "Set up", systemName: "keyboard", action: openKeyboardSetup)
-                    Divider().background(AppTheme.borderSoft)
-                    SettingsRow(title: "Open iOS Settings", detail: "", systemName: "gearshape") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    Divider().background(AppTheme.borderSoft)
-                    SettingsRow(title: "Check purchases", detail: "", systemName: "arrow.clockwise") {
-                        Task { await store.checkPurchases(account: account) }
-                    }
-                    .disabled(store.isLoading || account.isLoading)
-                }
-                .padding(.horizontal, 18)
-                .background(AppTheme.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(AppTheme.border, lineWidth: 1)
-                }
+        Form {
+            Section {
+                AccountSummaryCard(account: account)
+                    .listRowInsets(EdgeInsets())
             }
-
+            Section("Preferences") {
+                Button { sheet = .dictation } label: {
+                    Label("Languages & vocabulary", systemImage: "character.bubble")
+                }
+                Button { sheet = .model } label: {
+                    Label("Transcription mode & model", systemImage: "waveform")
+                }
+                Button(action: openKeyboardSetup) {
+                    Label("Set up VoiceType keyboard", systemImage: "keyboard")
+                }
+                Button(action: SystemSettings.open) {
+                    Label("Open iOS Settings", systemImage: "gearshape")
+                }
+                Button {
+                    Task { await store.checkPurchases(account: account) }
+                } label: {
+                    Label("Check purchases", systemImage: "arrow.clockwise")
+                }
+                .disabled(store.isLoading || account.isLoading)
+            }
             #if DEBUG
-            DeveloperToolsSection(account: account)
+            if AccountStore.developerCreditKey != nil {
+                DeveloperToolsSection(account: account)
+            }
             #endif
-
-            Button {
-                account.signOut()
-            } label: {
-                Text("Sign out")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(AppTheme.coral)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .contentShape(Rectangle())
+            Section {
+                Button("Sign out") { account.signOut() }
+                Button("Delete account", role: .destructive) { isConfirmingDelete = true }
             }
-            .background(AppTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(AppTheme.border, lineWidth: 1)
-            }
-            .buttonStyle(PlainHapticButtonStyle())
-            .disabled(account.isLoading || store.isLoading)
-
-            Button(role: .destructive) {
-                isConfirmingDelete = true
-            } label: {
-                Text("Delete account")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(AppTheme.coral)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PlainHapticButtonStyle())
             .disabled(account.isLoading || store.isLoading)
 
             if let message = store.statusMessage {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
+                Section { Text(message).font(.footnote).foregroundStyle(.secondary) }
             }
-
             if let error = account.errorMessage ?? store.errorMessage {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.coral)
-                    .frame(maxWidth: .infinity)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                Section { Text(error).font(.footnote).foregroundStyle(AppTheme.coral) }
             }
-
-            Text("VoiceType · v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1")")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(AppTheme.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 4)
+            Section {
+                Link("Privacy Policy", destination: URL(string: "https://apeonwheels.com/voicetype/privacy/")!)
+                Link("Contact Support", destination: Self.supportEmailURL)
+            } footer: {
+                Text("Your recordings are sent to VoiceType and OpenAI to be transcribed. VoiceType does not keep the audio.")
+            }
+            Section {
+                Text("VoiceType · v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1")")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
-        .sheet(isPresented: $isDictationPresented) { DictationSettingsView(userID: account.userID) }
+        .scrollContentBackground(.hidden)
+        .sheet(item: $sheet) { sheet in
+            switch sheet {
+            case .dictation: DictationSettingsView(userID: account.userID)
+            case .model: TranscriptionModelSettingsView(userID: account.userID)
+            }
+        }
         .alert("Delete account?", isPresented: $isConfirmingDelete) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
-                Task { await account.deleteAccount() }
+                Task {
+                    await account.deleteAccount { await store.purchaseWaitingBeforeDeletion(account: account) }
+                }
             }
         } message: {
             Text("This permanently deletes your VoiceType account, your remaining credit, and your transcription history. This can't be undone.")
@@ -1229,14 +1373,16 @@ private struct AccountSummaryCard: View {
 
     var body: some View {
         HStack(spacing: 14) {
+            // Deep green in both appearances, so the white and amber bars
+            // of the mark stay readable on it.
             Circle()
-                .fill(AppTheme.accent)
+                .fill(AppTheme.primaryControl)
                 .frame(width: 48, height: 48)
                 .overlay {
-                    VoiceTypeMark()
+                    VoiceTypeMark(barColor: .white)
                         .frame(width: 25, height: 22)
-                        .foregroundStyle(AppTheme.ink)
                 }
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(account.email.isEmpty ? "Signed in" : account.email)
@@ -1255,43 +1401,10 @@ private struct AccountSummaryCard: View {
     }
 }
 
-private struct SettingsRow: View {
-    let title: String
-    let detail: String
-    let systemName: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: systemName)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(AppTheme.inkSoft)
-                    .frame(width: 22)
-                Text(title)
-                    .font(.system(size: 15.5, weight: .medium))
-                    .foregroundStyle(AppTheme.ink)
-                Spacer()
-                if !detail.isEmpty {
-                    Text(detail)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(AppTheme.secondary)
-                }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(AppTheme.secondary.opacity(0.72))
-            }
-            .padding(.vertical, 15)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainHapticButtonStyle())
-    }
-}
-
 #if DEBUG
 private struct DeveloperToolsSection: View {
     @ObservedObject var account: AccountStore
+    @State private var result: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1302,220 +1415,32 @@ private struct DeveloperToolsSection: View {
 
             VStack(spacing: 10) {
                 Button {
-                    Task { await account.grantDeveloperCreditIfAvailable() }
+                    Task {
+                        result = nil
+                        result = await account.grantDeveloperCreditIfAvailable().message
+                    }
                 } label: {
                     Label("Grant Test API Credit", systemImage: "server.rack")
                         .frame(maxWidth: .infinity)
                         .frame(height: 46)
                 }
-                .buttonStyle(InkButtonStyle())
+                .modifier(PrimaryControlStyle())
                 .disabled(!account.isSignedIn)
+
+                if let result {
+                    Text(result)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.inkSoft)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("developer.grant.result")
+                }
             }
             .panelStyle()
         }
     }
 }
 #endif
-
-private struct KeyboardSetupScreen: View {
-    let close: () -> Void
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                Button(action: close) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(AppTheme.ink)
-                        .frame(width: 44, height: 44, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainHapticButtonStyle())
-                .accessibilityLabel("Back")
-
-                ScreenTitle(kicker: "Keyboard", title: "Set up voice typing", detail: "VoiceType uses the microphone in the background so you can dictate into text fields in other apps.")
-
-                KeyboardToggleIllustration()
-                    .accessibilityHidden(true)
-                Text("Example settings — enable these in the Settings app.")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.secondary)
-
-                VStack(spacing: 0) {
-                    SetupStep(index: "01", title: "Open Settings", detail: "Go to Settings → General → Keyboard → Keyboards.")
-                    Divider().background(AppTheme.borderSoft)
-                    SetupStep(index: "02", title: "Add VoiceType", detail: "Tap Add New Keyboard and choose VoiceType.")
-                    Divider().background(AppTheme.borderSoft)
-                    SetupStep(index: "03", title: "Allow Full Access", detail: "Tap VoiceType, then enable Allow Full Access so your keyboard can receive transcripts and control recording.")
-                    Divider().background(AppTheme.borderSoft)
-                    SetupStep(index: "04", title: "Turn on the background microphone", detail: "Return to VoiceType, sign in, and on Home tap Turn on keyboard mic. Allow microphone access when asked. You need credit to transcribe a clip.")
-                    Divider().background(AppTheme.borderSoft)
-                    SetupStep(index: "05", title: "Dictate in another app", detail: "Open a text field and use the globe key to select VoiceType. Tap the microphone icon to start, then the waveform to finish. Keep that field open until your text appears. You can also copy your transcript from History.")
-                }
-
-                Button {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                } label: {
-                    Label("Open Settings", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                }
-                .buttonStyle(InkButtonStyle())
-
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(AppTheme.accentDeep)
-                    Text("The microphone stays active until the selected session ends or you tap Turn off keyboard mic on Home. Only clips you start are sent for transcription. A phone call or another audio interruption can end the session; return to VoiceType to turn it on again. Some apps and secure text fields use the system keyboard instead.")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .lineSpacing(3)
-                        .foregroundStyle(AppTheme.inkSoft)
-                }
-                .padding(14)
-                .background(AppTheme.accentTint)
-                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 8)
-            .padding(.bottom, 30)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
-        }
-        .background(AppTheme.background.ignoresSafeArea())
-    }
-}
-
-private struct KeyboardToggleIllustration: View {
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                HStack(spacing: 10) {
-                    VoiceTypeMark()
-                        .frame(width: 25, height: 22)
-                    Text("VoiceType")
-                        .font(.system(size: 15, weight: .medium))
-                }
-                Spacer()
-                TogglePill()
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 11)
-
-            Divider().background(AppTheme.borderSoft)
-
-            HStack {
-                Text("Allow Full Access")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(AppTheme.ink)
-                Spacer()
-                TogglePill()
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 11)
-        }
-        .padding(18)
-        .background(AppTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(AppTheme.border, lineWidth: 1)
-        }
-    }
-}
-
-private struct TogglePill: View {
-    var body: some View {
-        Capsule()
-            .fill(AppTheme.accent)
-            .frame(width: 44, height: 26)
-            .overlay(alignment: .trailing) {
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 20, height: 20)
-                    .padding(.trailing, 3)
-            }
-    }
-}
-
-private struct SetupStep: View {
-    let index: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            Text(index)
-                .font(AppTheme.serif(26, weight: .regular))
-                .foregroundStyle(AppTheme.accentDeep)
-                .frame(width: 36, alignment: .leading)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(AppTheme.ink)
-                Text(detail)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .lineSpacing(3)
-                    .foregroundStyle(AppTheme.inkSoft)
-            }
-            Spacer()
-        }
-        .padding(.vertical, 14)
-    }
-}
-
-private struct RecordingLimitPicker: View {
-    @Binding var selection: RecordingDurationLimit
-    let isDisabled: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Session length")
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(1.8)
-                .textCase(.uppercase)
-                .foregroundStyle(AppTheme.secondary)
-
-            HStack(spacing: 6) {
-                ForEach(RecordingDurationLimit.allCases) { limit in
-                    Button {
-                        guard !isDisabled else { return }
-                        withAnimation(.snappy) {
-                            selection = limit
-                        }
-                    } label: {
-                        Text(limit.label)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(selection == limit ? AppTheme.surface : AppTheme.inkSoft)
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 44)
-                            .background(selection == limit ? AppTheme.ink : AppTheme.surface.opacity(0.72))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(selection == limit ? Color.clear : AppTheme.borderSoft, lineWidth: 1)
-                            }
-                    }
-                    .disabled(isDisabled)
-                    .buttonStyle(PlainHapticButtonStyle())
-                    .accessibilityAddTraits(selection == limit ? .isSelected : [])
-                }
-            }
-
-            Text("Keeps keyboard mic available for repeated clips. Time starts when you turn on the mic; starting or stopping a clip does not reset it. Changes apply to the current session.")
-                .font(.footnote)
-                .foregroundStyle(AppTheme.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if selection == .always {
-                Text("Forever lasts until you turn off the mic or iOS ends the session.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .opacity(isDisabled ? 0.62 : 1)
-    }
-}
 
 private enum RecorderPanel {
     static func format(_ elapsedSeconds: TimeInterval) -> String {
@@ -1530,50 +1455,21 @@ private enum RecorderPanel {
     }
 }
 
-private struct ProcessingRow: View {
-    var body: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-                .tint(AppTheme.coral)
-            Text("Transcribing")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(AppTheme.inkSoft)
-            Spacer()
-        }
-        .padding(12)
-        .background(AppTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-}
-
 private struct ScreenTitle: View {
-    let kicker: String
     let title: String
-    var detail: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            KickerText(text: kicker)
-            Text(title)
-                .font(AppTheme.serif(34, weight: .regular))
-                .foregroundStyle(AppTheme.ink)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-            if let detail {
-                Text(detail)
-                    .font(.system(size: 14.5, weight: .regular))
-                    .lineSpacing(4)
-                    .foregroundStyle(AppTheme.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
+        Text(title)
+            .font(AppTheme.serif(34, weight: .regular))
+            .foregroundStyle(AppTheme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
 private struct EmptyStateCard: View {
     let systemName: String
     let title: String
-    let detail: String
 
     var body: some View {
         VStack(spacing: 10) {
@@ -1583,11 +1479,6 @@ private struct EmptyStateCard: View {
             Text(title)
                 .font(AppTheme.serif(24, weight: .regular))
                 .foregroundStyle(AppTheme.ink)
-            Text(detail)
-                .font(.system(size: 14, weight: .medium))
-                .lineSpacing(4)
-                .foregroundStyle(AppTheme.secondary)
-                .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(26)
@@ -1597,23 +1488,6 @@ private struct EmptyStateCard: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(AppTheme.border, lineWidth: 1)
         }
-    }
-}
-
-private struct CircleIcon: View {
-    let systemName: String
-    let foreground: Color
-    let background: Color
-
-    var body: some View {
-        Circle()
-            .fill(background)
-            .frame(width: 54, height: 54)
-            .overlay {
-                Image(systemName: systemName)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(foreground)
-            }
     }
 }
 
@@ -1629,5 +1503,19 @@ private struct ToastView: View {
             .background(AppTheme.ink)
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .shadow(color: .black.opacity(0.14), radius: 14, x: 0, y: 8)
+    }
+}
+
+extension View {
+    /// Shows a transient message along the bottom of this view's safe area.
+    func toast(_ message: String?, bottomPadding: CGFloat) -> some View {
+        overlay(alignment: .bottom) {
+            if let message {
+                ToastView(message: message)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, bottomPadding)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
     }
 }

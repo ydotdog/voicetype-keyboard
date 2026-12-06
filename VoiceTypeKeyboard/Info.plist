@@ -40,7 +40,11 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).KeyboardViewController</string>
 	</dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>VoiceType Keyboard uses the microphone to turn your speech into text while you dictate.</string>
 	<key>VoiceTypeAppGroup</key>
 	<string>$(VOICETYPE_APP_GROUP)</string>
+	<key>VoiceTypeBackendURL</key>
+	<string>$(VOICETYPE_BACKEND_URL)</string>
 </dict>
 </plist>

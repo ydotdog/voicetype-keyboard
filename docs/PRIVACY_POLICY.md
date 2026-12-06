@@ -1,106 +1,185 @@
 # VoiceType Privacy Policy
 
-_Last updated: 2026-09-20_
+_Last updated: 2026-12-05_
 
-VoiceType ("the app", "we") turns your speech into text. This policy explains what
+VoiceType is provided by Apeonwheels Inc. ("we"). The app turns your speech into text. This policy explains what
 we collect, why, who processes it, and how you can delete it.
 
-Public URL: https://voicetype.y.dog/privacy
+Public URL: https://apeonwheels.com/voicetype/privacy/
 
 ## Summary
 
-- We do **not** track you across other apps or websites.
-- We do **not** sell your data or share it with data brokers or advertisers.
-- You can delete your account from inside the app at any time (Settings → Delete
-  account). A minimal welcome-credit abuse-prevention marker remains as described below.
+- The microphone is on only while you dictate. Nothing is recorded between clips.
+- **We do not keep your audio.** Our server passes each clip to an AI transcription
+  provider and discards it. How long a provider keeps what it receives is set by
+  that provider's own policy, described under "AI transcription providers".
+- The keyboard has no letter keys. It does not see or send what you type.
+- We do **not** track you across other apps or websites, show ads, or sell your data.
+- You can delete your account in the app at any time (Settings → Delete account).
 
 ## What we collect and why
 
-| Data | Why | Linked to you | Kept |
+| Data | Why | Linked to you | Kept by us |
 | --- | --- | --- | --- |
 | Apple account identifier and email (from Sign in with Apple) | Create and sign in to your account | Yes | Until you delete your account |
-| Name (only if you choose to share it at sign-in) | Personalize your account | Yes | Until you delete your account |
-| Audio you record | Sent to our transcription provider to produce text | Yes, in transit | Processed transiently on our server; unfinished or failed recordings are saved privately on your device for retry |
-| Transcribed text | Returned to you and shown in your history | Yes | Until you delete your account |
-| Purchase records (StoreKit transaction identifiers) | Verify credit purchases and prevent duplicate grants | Yes | Until you delete your account |
-| Keyed hash of Apple account identifier and first welcome-credit grant time | Prevent repeated welcome-credit claims after account deletion | Pseudonymous | Retained after account deletion while the welcome-credit program operates |
+| Name (only if you choose to share it at sign-in) | Identify your account | Yes | Until you delete your account |
+| Audio you record | Turn your speech into text | Yes, in transit | Not kept. Our server holds a clip only while it is being transcribed. A clip that could not be transcribed stays on your device until you retry or delete it |
+| Language choices, transcription model, and up to 50 recent vocabulary words sent with a clip | Improve recognition of the words you use | Yes, in transit | Not kept on our server. Saved on your device |
+| Transcribed text | Return it to you, and return the same result without a second charge if your device retries | Yes | Until you delete your account. History in the app is stored on your device |
+| Clip length, model, cost, and credit balance records | Charge the right amount and show your balance | Yes | Until you delete your account |
+| Purchase records (App Store transaction data) | Verify credit purchases, prevent duplicate grants, handle refunds | Yes | Until you delete your account. For packs bought in the 90 days before deletion, the App Store transaction identifier, pack size, and unused amount are kept for 90 days more, without your account |
+| Operational logs: account and transaction identifiers, event times, clip length, cost. No audio, transcript text, or email | Operate, secure, and troubleshoot the service | Yes, when identifiers are present | Until logs rotate or are deleted |
+| Keyed hash of your Apple account identifier and the time of the welcome-credit grant | Stop the welcome credit from being claimed again after account deletion | Pseudonymous | Kept after account deletion while the welcome-credit program operates |
 
 We never ask for your Apple password. Sign in with Apple lets you hide your email
 with Apple's private relay; we support that.
 
-## How transcription works
+## How dictation works
 
-When you record, the app keeps an audio session active so the VoiceType keyboard
-can mark the speech to transcribe. Audio is sent over an encrypted connection to
-our backend, which forwards it to our speech-to-text provider, **OpenAI**, solely
-to generate the transcript. Our server processes audio transiently without retaining
-audio files. While keyboard mic is on, the app continuously records temporary
-audio on your device; only the clip you start and finish from the keyboard is submitted. Idle
-audio files are periodically replaced and are not uploaded. The resulting transcript is stored in your account so you can
-reuse it and is cached in a shared container on your device so the keyboard can
-insert it into the current text field.
+You allow the microphone once in VoiceType. After that the VoiceType keyboard
+records a clip itself, inside the app you are typing in. It records only from the
+moment you press its microphone to the moment the clip ends: when you tap to
+finish, let go after holding, dismiss the keyboard, or reach the 10-minute clip
+limit. Nothing is recorded between clips, and the microphone is not kept open in
+the background.
 
-Unfinished or failed recordings are saved separately in the app's private device
-storage so you can retry from History after a connection failure or app restart.
-Each saved recording is excluded from device backups and is removed after its
-successful transcription, when you delete it from History, when you explicitly
-sign out, or after account deletion. An expired login preserves these recordings
-for the same account to recover after signing in again; signing in to a different
-account removes them. New recordings do not replace older failed recordings.
+The clip is sent over an encrypted connection to our server, which forwards it to
+an AI transcription provider solely to produce the text. The text comes back to
+the keyboard, which inserts it into the text field you are using.
 
-## Language preferences and personal vocabulary
+You choose how a clip becomes text in Settings → Transcription mode & model:
 
-Language choices and vocabulary are saved per account on this device. You can add
-names and phrases, or review and save a spelling suggested when you correct a
-transcript in History. We do not learn from text typed in other apps. Up to 50
-recent words and your language choices accompany each recording sent to our
-backend and OpenAI. These hints are processed transiently, not stored as a
-server-side vocabulary profile. A failed recording retains its original hints
-until it is transcribed or deleted. You can disable learning and remove individual
-words or clear the vocabulary in Settings. Signing out keeps this device's
-preferences for the same account; deleting the account removes them here.
-History corrections are local edits and do not update the server transcript.
+- **After recording** and **Streaming** upload the clip after it finishes.
+- **Live** streams the clip's audio while you speak, so text appears before you
+  finish. Audio that Live has already sent is processed and charged however the
+  clip ends, including when you cancel it. If Live cannot finish a clip, for
+  example because the connection drops, the recording is also uploaded so you
+  still get your text. Live uses about 3 MB of
+  data per minute and is not used in Low Data Mode.
 
-## Third parties
+A clip that could not be transcribed is saved in VoiceType's private storage on
+your device and appears in History, where you can retry or delete it. It is
+removed after it is transcribed, when you delete it, when you sign out, or when
+you delete your account.
 
-- **Apple** — Sign in with Apple (authentication) and the App Store (payments).
-- **OpenAI** — speech-to-text processing of the audio you submit.
+## AI transcription providers
+
+VoiceType does not run its own speech recognition. Your clip, your language
+choices, and your vocabulary hints are sent to an AI provider to be transcribed.
+
+**We do not keep your audio.** What a provider does with the data it receives,
+including how long it keeps it, is governed by that provider's own policy, not by
+us. We use providers' paid API services, and we choose providers whose terms say
+that API data is not used to train their models by default.
+
+Current provider:
+
+- **OpenAI** (United States). OpenAI's
+  [API data policy](https://developers.openai.com/api/docs/guides/your-data)
+  states, as of the date above:
+  - **After recording** and **Streaming** use OpenAI's audio transcription API.
+    OpenAI states that it does not retain data sent to this API for abuse
+    monitoring.
+  - **Live** uses OpenAI's Realtime API. OpenAI states that it may retain data
+    sent through this API for up to 30 days for abuse monitoring, after which it
+    is deleted.
+  - OpenAI states that it does not use API data to train its models unless the
+    customer opts in. We have not opted in.
+
+We may add or change providers. Before your audio is sent to a new provider, we
+will name it here and in the app. Each provider's retention follows that
+provider's policy, and we will link to it in this section.
+
+## Other third parties
+
+- **Apple** — Sign in with Apple (authentication) and the App Store (purchases
+  and refunds). If you ask Apple to refund a credit pack, Apple may ask us how
+  much of it was used. We answer with the share of the pack that was used and
+  whether the purchase was delivered, so that Apple can decide the refund. We
+  send Apple no audio, transcripts, or other content.
+- **Google Cloud** — hosts our server and account database in the United States.
 
 We do not integrate advertising or analytics SDKs.
 
 ## Microphone and Full Access
 
-- **Microphone:** after you turn on keyboard mic, recording continues while you
-  use other apps until you turn it off or the selected session duration ends.
-  Only clips you start and finish from the keyboard are sent for transcription.
-- **Keyboard Full Access:** the VoiceType keyboard requests Full Access so it can
-  read the latest transcript from the app's shared container and insert it. The
-  keyboard itself does not transmit your keystrokes to us.
+- **Microphone:** the keyboard uses the microphone only while a clip you started
+  is recording. Only those clips are sent for transcription.
+- **Keyboard Full Access:** iOS requires Full Access before a keyboard can use
+  the network or the microphone. VoiceType needs it to record your clip, send it
+  for transcription, and read your sign-in session and dictation settings. The
+  VoiceType keyboard has no letter keys and does not send what you type or the
+  text already in a field. It reads the clipboard only when you tap Paste.
+
+## Language preferences and personal vocabulary
+
+Your language choices, transcription mode and model, and vocabulary are saved on
+your device. You can add names and phrases, or save the spellings suggested when
+you correct a transcript in History. When you save a fix for a misheard form, the
+app remembers that form and replaces it in new transcripts on this device;
+misheard forms are never sent to our server or a provider. We do not learn from
+text you type in other apps. Up to 50 recent vocabulary words accompany each clip
+as recognition hints; they are not stored on our server as a profile. You can
+turn off suggestions, remove words, or clear the vocabulary in Settings.
+Corrections you make in History are local edits.
+
+## Storage on your device
+
+History (up to the 100 most recent transcripts), your balance, and your dictation
+settings are stored on your device in storage shared between the app and its
+keyboard. Your sign-in session is stored in the device Keychain, shared only with
+the VoiceType keyboard; your account ID and the email address shown in Settings
+are kept in the app's own storage while you are signed in. Signing out or
+deleting your account removes the session, History, and saved recordings from
+the device. If your session expires by itself, History and saved recordings stay
+on the device so that signing in to the same account brings them back; signing
+in to a different account removes them. History and settings can be part of a backup of your device that you make with
+Apple (iCloud or a computer). Saved recordings are kept out of backups, and
+your sign-in session cannot be restored to another device.
 
 ## Data retention and deletion
 
-Your account data is kept until you delete it. To delete your account:
+Your account data is kept until you delete your account. To delete it:
 
 1. Open VoiceType.
 2. Go to **Settings → Delete account**.
 3. Confirm.
 
-This permanently removes your user record, remaining credit, transcription
-history, and stored purchase records, and revokes the app's Sign in with Apple
-token grant. Deletion cannot be undone. Purchases already consumed are not
-refundable through deletion; refunds are handled by Apple.
+This removes your user record, remaining credit, transcripts, and purchase
+records from our service (except as described below), and revokes the app's Sign in with Apple grant.
+Deletion cannot be undone and does not refund purchases; refunds are handled by
+Apple. Restricted disaster-recovery backups may hold earlier copies until those
+backups are replaced; they are not used to operate a deleted account. Operational
+logs may contain account and transaction identifiers until they rotate.
 
-To prevent repeated welcome-credit claims, we retain only a keyed hash of your
-Apple account identifier and the original grant time after deletion. This marker
-contains no raw Apple identifier, email, name, or VoiceType account identifier.
-It cannot restore your deleted account or content and is not used for advertising
-or tracking. It remains while the welcome-credit program operates so the same
-Apple identity cannot claim the first-use offer again.
+If you bought a credit pack in the 90 days before deleting your account, we keep
+that pack's App Store transaction identifier, its size, and how much of it was
+unused, for 90 days after deletion. Apple may ask us how much of a pack was used
+when a refund is requested, and this lets us answer. The record is not linked to
+your account, Apple identifier, email, or any content, and is then deleted.
 
-When Apple refunds a credit pack, its credits are removed. If some were already
-used, your balance may be negative and you need sufficient credit before
-transcribing again. We never charge a payment method automatically. If Apple
-reverses the refund, the removed credits are restored.
+To stop the welcome credit from being claimed repeatedly, we keep a keyed hash of
+your Apple account identifier and the grant time after deletion. It contains no
+raw Apple identifier, email, name, or VoiceType account identifier, cannot
+restore your account or content, and is not used for advertising or tracking.
+
+## Purchases and refunds
+
+Credit packs are bought through the App Store. We receive the transaction record,
+not your payment details. Refunds are requested from and decided by Apple. Credit
+is spent as you dictate, so we ask Apple to refund the part of a pack that has
+not been used. While a refund request is open, the credit it covers cannot be
+spent. When Apple refunds a pack, the refunded credit is removed from your
+balance. Your balance never goes below zero, and we never charge a payment method
+automatically. If Apple reverses a refund, the removed credit is restored.
+
+## Security
+
+We use encrypted connections between the app, our server, and transcription
+providers. Access to account data and backups is restricted to authorized service
+administration. Network services necessarily receive connection information such
+as an IP address when you connect. No transmission or storage system can be
+guaranteed completely secure.
 
 ## Children
 
@@ -114,4 +193,4 @@ updated" date above.
 
 ## Contact
 
-Questions or requests: **kq@apeonwheels.com**
+Questions or requests: **kyleqi@apeonwheels.com**

@@ -35,6 +35,30 @@ struct RecordingRecoveryQueueTests {
         #expect(try Data(contentsOf: secondURL) == Data(second.requestID.uuidString.utf8))
     }
 
+    @Test func aRecordingThatCouldNotBeReadAtLaunchSurvivesRemovingTheOthers() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("queue")
+        let queue = RecordingRecoveryQueue(directory: directory)
+        let listed = try recording(in: root)
+        let unread = try recording(in: root)
+        #expect(queue.save(listed))
+        #expect(queue.save(unread))
+        // Its record cannot be read at this launch.
+        let record = directory.appendingPathComponent(unread.requestID.uuidString).appendingPathComponent("recording.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: record.path)
+        let launched = RecordingRecoveryQueue(directory: directory)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: record.path)
+        #expect(launched.recordings.keys.sorted { $0.uuidString < $1.uuidString } == [listed.requestID])
+
+        try launched.remove(id: listed.requestID)
+
+        #expect(RecordingRecoveryQueue(directory: directory).recordings.keys.map { $0 } == [unread.requestID])
+        // With nothing left in it, the folder goes.
+        try RecordingRecoveryQueue(directory: directory).remove(id: unread.requestID)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+    }
+
     @Test func migratesLegacyRequestOwnerAndClipOffsetsWithoutLosingAudio() throws {
         let root = try folder()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -1,0 +1,34 @@
+DICTATION IN THE KEYBOARD
+
+VoiceType is a speech-to-text keyboard for iOS 26 and later. The keyboard records a clip only between the moment the user presses its microphone and the moment the clip ends. VoiceType does not use background audio: the app keeps no microphone open while other apps are in the foreground, and it shows no Live Activity.
+
+CHANGES SINCE THE PREVIOUS REVIEW
+
+Guideline 4.4.1: the keyboard now works without Full Access and without a network connection. With Full Access off it is a complete typing keyboard: letters with shift and caps lock, numbers, symbols, space, return, delete, and the globe key to switch keyboards. A line above the keys explains that Full Access is needed only for dictation. To see it, add the VoiceType keyboard, leave Allow Full Access off, and select VoiceType in any text field.
+
+Guideline 5: VoiceType is not distributed in China mainland. That storefront is deselected under Pricing and Availability for the app and its in-app purchases.
+
+TEST ON IPHONE OR IPAD
+
+1. Launch VoiceType and use Sign in with Apple. An Apple Account signed in on the device is required. A new account starts with welcome credit, enough for many short test clips in any mode, so no purchase is needed to test. The Credit tab shows the balance.
+2. On Home, allow the microphone when asked. Home then shows that the microphone is allowed.
+3. VoiceType's setup screens link to the right place. By hand: device Settings > Apps > VoiceType > Keyboards, turn on VoiceType, then turn on Allow Full Access. (Settings > General > Keyboard > Keyboards > Add New Keyboard also works.)
+4. In an editable Apple Note, select VoiceType using the globe/input-mode control.
+5. Tap the keyboard microphone, speak a short sentence, then tap the waveform to finish. Holding the microphone and letting go also finishes the clip. Keep the same text field open until the text is inserted.
+6. Return to VoiceType. The transcript is also available in History.
+
+USER CONTROL
+
+Recording starts only when the user presses the keyboard microphone and stops when the clip ends, the keyboard is dismissed, or the 10-minute clip limit is reached. Nothing is recorded between clips. If the user is signed out or has not allowed the microphone, the keyboard's microphone key opens VoiceType instead. Secure fields and apps that prohibit third-party keyboards use the system keyboard. The keyboard records with WebKit's audio capture (getUserMedia in a WKWebView inside the keyboard), under the microphone permission the user gave VoiceType and only with Full Access on; iOS shows its microphone indicator for the whole time a clip is recorded.
+
+FULL ACCESS AND DATA PROCESSING
+
+Full Access lets the keyboard read the sign-in session and dictation settings that VoiceType shares with it and send the recorded clip for transcription. It does not upload text typed in the host app. Settings > Transcription mode & model (and Home) offers After recording, Streaming (default), and Live; the keyboard follows the selected mode. Cloud transcription sends recorded audio, selected languages and vocabulary hints to VoiceType's server and OpenAI. In Live mode, the keyboard streams the active clip's audio through VoiceType's server to OpenAI's Realtime API while the user speaks so text appears in the field as they talk; nothing is recorded or sent between clips. VoiceType's server does not keep the audio. OpenAI states that it may retain Realtime API data for up to 30 days for abuse monitoring; this is disclosed in the privacy policy, and the app states before the microphone prompt and in Settings that recordings are sent to VoiceType and OpenAI.
+
+Privacy: https://apeonwheels.com/voicetype/privacy/
+Support: https://apeonwheels.com/voicetype/support/
+In the app, Settings > Privacy Policy opens the policy and Settings > Contact Support opens an email to our support address.
+
+OTHER REVIEW PATHS
+
+History preserves failed recordings with Retry and Delete. Credit is sold as three consumable App Store packs (Small, Medium, Large) on the Credit tab; there is no subscription. Settings > Check purchases reconciles unfinished purchases. During review, a sandbox purchase completes the full App Store flow and adds the credit shown on the pack to the balance, exactly as a production purchase does. The welcome credit is enough to test dictation without buying anything. Credit is spent by the length of audio processed and the model; a clip with no speech is still charged for its audio, and the keyboard says so ("No speech detected — audio still charged"). Settings > Delete account requests permanent deletion and revokes the stored Apple sign-in grant. Temporary revocation failures are shown so deletion can be retried.

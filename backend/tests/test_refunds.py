@@ -71,19 +71,123 @@ def test_refund_and_reversal_are_idempotent_and_ordered(tmp_path, monkeypatch):
             assert conn.execute("SELECT COUNT(*) FROM credit_ledger WHERE kind = 'storekit_refund'").fetchone()[0] == 2
 
 
-def test_consumed_refund_can_go_negative_and_blocks_new_provider_spend(tmp_path, monkeypatch):
+def spend(main, user, amount, source_id="test-spend"):
+    with main.db() as conn:
+        main.insert_ledger(conn, user_id=user["payload"]["user"]["id"], amount_usd_micros=-amount,
+            kind="transcription", description="previous consumption", source_id=source_id)
+
+
+def test_refund_of_a_used_pack_takes_what_is_left_and_never_goes_below_zero(tmp_path, monkeypatch):
     main = load_main(tmp_path, monkeypatch)
     with TestClient(main.app) as client:
         user = auth(client, "alice")
         payload = purchase_payload(main, user)
         deliver_purchase(client, user, payload)
-        with main.db() as conn:
-            main.insert_ledger(conn, user_id=user["payload"]["user"]["id"], amount_usd_micros=-100_000,
-                kind="transcription", description="previous consumption", source_id="test-spend")
+        spend(main, user, 100_000)
         verified_event(main, monkeypatch, payload)
         assert notify(client).status_code == 200
-        assert balance(client, user) == -100_000
+        assert balance(client, user) == 0
+        with main.db() as conn:
+            assert main.ledger_balance_for_user(conn, user["payload"]["user"]["id"]) == 0
         assert transcribe(client, user).status_code == 402
+        # A reversal gives back what the refund took, not the whole pack.
+        verified_event(main, monkeypatch, payload, kind="REFUND_REVERSED", signed_date=2000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 890_000
+
+
+def test_prorated_refund_takes_back_only_the_refunded_share(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        spend(main, user, 297_000)
+        verified_event(main, monkeypatch, {**payload, "revocationType": "REFUND_PRORATED", "revocationPercentage": 70_000})
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 0
+        with main.db() as conn:
+            row = conn.execute("SELECT amount_usd_micros FROM credit_ledger WHERE kind = 'storekit_refund'").fetchone()
+            assert row[0] == -693_000
+
+
+def test_consumption_request_reports_usage_and_holds_the_unused_credit(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: sent.append((tx, answer)) or True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        spend(main, user, 297_000)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST")
+        assert notify(client).json() == {"ok": True, "answered": True}
+        assert sent == [("refund-tx", {"consumption_percentage": 30_000, "refund_preference": "GRANT_PRORATED", "unused_usd_micros": 693_000})]
+        # The credit under the refund request cannot be spent while Apple decides.
+        assert balance(client, user) == 0
+        assert notify(client).json()["already_processed"]
+        assert len(sent) == 1
+        verified_event(main, monkeypatch, payload, kind="REFUND_DECLINED", signed_date=2000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 693_000
+        # A granted refund also ends the hold, and takes the refunded share.
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST", signed_date=3000)
+        notify(client)
+        verified_event(main, monkeypatch, {**payload, "revocationType": "REFUND_PRORATED", "revocationPercentage": 70_000}, signed_date=4000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 0
+        with main.db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM storekit_refund_holds").fetchone()[0] == 0
+            assert main.ledger_balance_for_user(conn, user["payload"]["user"]["id"]) == 0
+
+
+def test_consumption_answer_asks_apple_to_decline_a_spent_pack_and_grant_an_unused_one():
+    import main
+    assert main.refund_consumption_answer(990_000, 0)["refund_preference"] == "DECLINE"
+    assert main.refund_consumption_answer(990_000, -5)["consumption_percentage"] == 100_000
+    assert main.refund_consumption_answer(990_000, 2_000_000) == {
+        "consumption_percentage": 0, "refund_preference": "GRANT_FULL", "unused_usd_micros": 990_000}
+
+
+def test_failed_consumption_answer_is_retried_by_apple(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    def fail(*args):
+        raise RuntimeError("apple unavailable")
+    monkeypatch.setattr(main, "send_refund_consumption", fail)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST")
+        assert notify(client).status_code == 503
+        monkeypatch.setattr(main, "send_refund_consumption", lambda *args: False)
+        assert notify(client).json() == {"ok": True, "answered": False}
+        assert balance(client, user) == 0
+
+
+def test_sandbox_purchase_adds_credit_only_for_listed_accounts(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        tester, owner = auth(client, "tester"), auth(client, "owner")
+        before = balance(client, tester)
+        sandbox = {**purchase_payload(main, tester, "sandbox-1"), "environment": "Sandbox"}
+        response = deliver_purchase(client, tester, sandbox)
+        assert response.status_code == 200
+        assert response.json()["granted_usd_micros"] == 0 and not response.json()["already_processed"]
+        assert balance(client, tester) == before
+        assert deliver_purchase(client, tester, sandbox).json()["already_processed"]
+        # A refund of a purchase that added nothing takes nothing.
+        verified_event(main, monkeypatch, sandbox)
+        main_event_env = {"environment": "Sandbox"}
+        monkeypatch.setattr(main, "verify_storekit_notification", lambda signed, e=main.verify_storekit_notification(""): {**e, **main_event_env})
+        assert notify(client).status_code == 200
+        assert balance(client, tester) == before
+        monkeypatch.setattr(main, "STOREKIT_SANDBOX_CREDIT_USERS", f"someone-else, {owner['payload']['user']['id'].upper()}")
+        owned = {**purchase_payload(main, owner, "sandbox-2"), "environment": "Sandbox"}
+        assert deliver_purchase(client, owner, owned).json()["granted_usd_micros"] == 990_000
+        assert deliver_purchase(client, tester, {**sandbox, "transactionId": "sandbox-3"}).json()["granted_usd_micros"] == 0
+        production = {**purchase_payload(main, tester, "production-1"), "environment": "Production"}
+        assert deliver_purchase(client, tester, production).json()["granted_usd_micros"] == 990_000
 
 
 def test_refund_uses_original_grant_even_if_catalog_credit_changes(tmp_path, monkeypatch):
@@ -278,3 +382,129 @@ def test_signed_notification_and_nested_transaction_are_both_verified(tmp_path, 
         rejected_outer = client.post("/v1/billing/storekit/notifications", json={"signedPayload": fake_jws(notification)})
         assert rejected_outer.status_code == 401
     assert ocsp_checks
+
+
+def test_refund_requested_after_account_deletion_still_reports_what_was_used(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: sent.append((tx, answer)) or True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        older, newer = purchase_payload(main, user, "pack-1"), purchase_payload(main, user, "pack-2")
+        deliver_purchase(client, user, older)
+        deliver_purchase(client, user, newer)
+        # 1,980,000 bought, 1,287,000 spent: the 693,000 left counts once, against the newer pack.
+        spend(main, user, 1_287_000)
+        assert client.delete("/v1/account", headers=user["headers"]).status_code == 200
+        with main.db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM storekit_transactions").fetchone()[0] == 0
+            assert [tuple(row) for row in conn.execute(
+                "SELECT transaction_id, grant_usd_micros, unused_usd_micros FROM storekit_deleted_purchases "
+                "ORDER BY transaction_id")] == [("pack-1", 990_000, 0), ("pack-2", 990_000, 693_000)]
+        verified_event(main, monkeypatch, older, kind="CONSUMPTION_REQUEST")
+        assert notify(client).json() == {"ok": True, "answered": True}
+        verified_event(main, monkeypatch, newer, kind="CONSUMPTION_REQUEST", signed_date=2000)
+        assert notify(client).json() == {"ok": True, "answered": True}
+    assert sent == [
+        ("pack-1", {"consumption_percentage": 100_000, "refund_preference": "DECLINE", "unused_usd_micros": 0}),
+        ("pack-2", {"consumption_percentage": 30_000, "refund_preference": "GRANT_PRORATED", "unused_usd_micros": 693_000}),
+    ]
+    # The record names no account and is dropped once Apple's refund window has passed.
+    with main.db() as conn:
+        conn.execute("UPDATE storekit_deleted_purchases SET created_at = '2020-01-01T00:00:00+00:00'")
+    with TestClient(main.app):
+        with main.db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM storekit_deleted_purchases").fetchone()[0] == 0
+
+
+def hold_credit(main, user, amount, used=0, kind="realtime"):
+    with main.db() as conn:
+        conn.execute(
+            "INSERT INTO credit_reservations (id, user_id, amount_usd_micros, kind, created_at, used_usd_micros) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (f"hold-{amount}", user["payload"]["user"]["id"], amount, kind, main.utc_now(), used))
+
+
+def test_consumption_request_counts_a_transcription_in_progress_as_used(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: sent.append(answer) or True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        hold_credit(main, user, 297_000)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST")
+        assert notify(client).json() == {"ok": True, "answered": True}
+        # The credit the transcription holds is not frozen twice, so the balance stays at zero, not below.
+        assert balance(client, user) == 0
+    assert sent == [{"consumption_percentage": 30_000, "refund_preference": "GRANT_PRORATED", "unused_usd_micros": 693_000}]
+
+
+def test_account_deleted_during_a_live_clip_counts_the_audio_already_sent(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        deliver_purchase(client, user, purchase_payload(main, user))
+        hold_credit(main, user, 500_000, used=297_000)
+        assert client.delete("/v1/account", headers=user["headers"]).status_code == 200
+        with main.db() as conn:
+            assert conn.execute("SELECT unused_usd_micros FROM storekit_deleted_purchases").fetchone()[0] == 693_000
+
+
+def test_apple_notifications_have_their_own_rate_limit():
+    import main
+    assert main.rate_limit_for_path("/v1/billing/storekit/notifications") == main.STOREKIT_NOTIFICATION_RATE_LIMIT_PER_WINDOW
+    assert main.rate_limit_for_path("/v1/billing/storekit/transactions") == main.BILLING_RATE_LIMIT_PER_WINDOW
+    assert main.STOREKIT_NOTIFICATION_RATE_LIMIT_PER_WINDOW > main.BILLING_RATE_LIMIT_PER_WINDOW
+
+
+def test_account_deleted_during_an_upload_counts_the_credit_it_holds(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        deliver_purchase(client, user, purchase_payload(main, user))
+        hold_credit(main, user, 297_000, kind="transcription")
+        assert client.delete("/v1/account", headers=user["headers"]).status_code == 200
+        with main.db() as conn:
+            assert conn.execute("SELECT unused_usd_micros FROM storekit_deleted_purchases").fetchone()[0] == 693_000
+
+
+def test_a_live_clip_already_settled_is_not_counted_twice_when_the_account_is_deleted(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        deliver_purchase(client, user, purchase_payload(main, user))
+        # The session is charged and its hold released, but it has not left
+        # the list of running sessions yet.
+        spend(main, user, 297_000)
+        relay = type("Relay", (), {"forwarded_seconds": 600.0, "text": type("Text", (), {"usage_seconds": 600.0})()})()
+        main._realtime_sessions["settled"] = {"user_id": user["payload"]["user"]["id"], "reservation_id": "gone",
+                                              "model": next(iter(main.REALTIME_PRICING)), "relay": relay}
+        try:
+            assert client.delete("/v1/account", headers=user["headers"]).status_code == 200
+        finally:
+            main._realtime_sessions.pop("settled", None)
+        with main.db() as conn:
+            assert conn.execute("SELECT unused_usd_micros FROM storekit_deleted_purchases").fetchone()[0] == 693_000
+
+
+def test_sandbox_credit_for_everyone_ends_by_itself(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+    main = load_main(tmp_path, monkeypatch)
+    today = date.today()
+    with TestClient(main.app) as client:
+        tester = auth(client, "tester")
+        sandbox = lambda n: {**purchase_payload(main, tester, f"sandbox-{n}"), "environment": "Sandbox"}
+        monkeypatch.setattr(main, "STOREKIT_SANDBOX_CREDIT_USERS", "*")
+        # Without a last day, "*" does nothing.
+        monkeypatch.setattr(main, "STOREKIT_SANDBOX_CREDIT_ALL_UNTIL", "")
+        assert deliver_purchase(client, tester, sandbox(1)).json()["granted_usd_micros"] == 0
+        monkeypatch.setattr(main, "STOREKIT_SANDBOX_CREDIT_ALL_UNTIL", (today + timedelta(days=7)).isoformat())
+        assert deliver_purchase(client, tester, sandbox(2)).json()["granted_usd_micros"] == 990_000
+        assert client.get("/health/ready").json()["checks"]["sandbox_credit_for_everyone_until"] == (
+            today + timedelta(days=7)).isoformat()
+        # The day after, it has ended without anyone turning it off.
+        monkeypatch.setattr(main, "STOREKIT_SANDBOX_CREDIT_ALL_UNTIL", (today - timedelta(days=1)).isoformat())
+        assert deliver_purchase(client, tester, sandbox(3)).json()["granted_usd_micros"] == 0
+        assert client.get("/health/ready").json()["checks"]["sandbox_credit_for_everyone_until"] is None

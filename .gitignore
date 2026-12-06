@@ -13,3 +13,10 @@ __pycache__/
 *.sqlite3
 *.log
 *.p8
+
+# Recruitment video: keep the sources and the finished film, not what the scripts regenerate
+video/*.zip
+video/*/assets/*.wav
+video/*/assets/voice-test.mp3
+video/*/evidence/transfer.json
+video/*/evidence/douyin-published.png

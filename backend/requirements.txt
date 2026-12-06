@@ -5,4 +5,8 @@ psycopg[binary,pool]==3.2.13
 python-multipart==0.0.20
 app-store-server-library==3.1.2
 uvicorn[standard]==0.38.0
+# realtime.py imports websockets.asyncio.client, which needs 13 or later.
+# 17.1 is what production runs (Python 3.12); it needs Python 3.11.
+websockets==17.1; python_version >= "3.11"
+websockets==15.0.1; python_version < "3.11"
 opencc-python-reimplemented==0.1.7

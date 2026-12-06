@@ -1,66 +1,71 @@
 import Foundation
 
-struct RecordingAudioLevelSample: Codable, Equatable {
-    let sessionID: String
+struct RecordingAudioLevelReading: Equatable, Sendable {
     let level: Double
-    let sampledAt: TimeInterval
+    let peak: Double
 
-    var date: Date { Date(timeIntervalSince1970: sampledAt) }
+    static let zero = RecordingAudioLevelReading(level: 0, peak: 0)
 }
 
-/// A tiny, disposable signal separate from durable preferences and session IPC.
-/// Atomic replacement lets the keyboard read complete measured samples without
-/// flushing UserDefaults, rewriting dates or updating Live Activities per frame.
-enum RecordingAudioLevelStore {
-    private static let encoder = JSONEncoder()
-    private static let decoder = JSONDecoder()
-    private static let fileURL: URL? = {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: AppConstants.appGroup
-        ) else { return nil }
-        let directory = container.appendingPathComponent("Library/Caches/RecordingMeter", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            return directory.appendingPathComponent("level.json")
-        } catch { return nil }
-    }()
+/// A meter for a microphone whose gain is not known in advance. The keyboard's
+/// capture is unprocessed and quiet, so fixed decibel bounds leave speech as a
+/// row of dots. This one keeps a running estimate of the room and of the speaker's loudest recent sound and draws
+/// between the two: silence is zero and ordinary speech fills the height,
+/// whatever the hardware gain.
+struct RecordingAudioLevelAutoRange {
+    /// A finger landing on the phone is louder than any speech after it.
+    static let settlingTime: TimeInterval = 0.15
+    /// Below this the bar would only flicker with room noise.
+    static let noiseGate: Double = 0.03
 
-    static func publish(sessionID: String, level: Double, at date: Date = Date()) {
-        guard let fileURL, !sessionID.isEmpty, date.timeIntervalSince1970.isFinite else { return }
-        let sample = RecordingAudioLevelSample(
-            sessionID: sessionID,
-            level: level.isFinite ? min(1, max(0, level)) : 0,
-            sampledAt: date.timeIntervalSince1970
-        )
-        guard let data = try? encoder.encode(sample) else { return }
-        #if os(iOS)
-        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        #else
-        let options: Data.WritingOptions = .atomic
-        #endif
-        do {
-            try data.write(to: fileURL, options: options)
-        } catch {
-            // iOS may purge Caches during a long mic session. Restore only this
-            // disposable signal directory, without changing recording state.
-            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: fileURL, options: options)
+    private var roomDB: Double = -60
+    private var speechDB: Double = -30
+    private var elapsed: TimeInterval = 0
+
+    mutating func measure(averageDB: Double, peakDB: Double, duration: TimeInterval) -> RecordingAudioLevelReading {
+        guard averageDB.isFinite, duration > 0 else { return .zero }
+        let average = max(averageDB, -90)
+        let peak = max(peakDB.isFinite ? peakDB : average, average)
+        elapsed += duration
+
+        // The room is the quietest the microphone has been lately: it follows
+        // a drop at once and creeps up, so pauses between words reset it.
+        roomDB = average < roomDB ? average : min(roomDB + 3 * duration, average, -30)
+        let floor = roomDB + 8
+        if elapsed > Self.settlingTime, peak > speechDB {
+            speechDB = min(peak, -3)
+        } else {
+            speechDB = max(speechDB - 6 * duration, floor + 18)
         }
-    }
+        let ceiling = speechDB - 2
 
-    static func latest(for sessionID: String, at now: Date = Date()) -> RecordingAudioLevelSample? {
-        guard let fileURL, !sessionID.isEmpty,
-              let data = try? Data(contentsOf: fileURL),
-              let sample = try? decoder.decode(RecordingAudioLevelSample.self, from: data),
-              sample.sessionID == sessionID, sample.level.isFinite,
-              (0...1).contains(sample.level), sample.sampledAt.isFinite,
-              (-0.1...0.4).contains(now.timeIntervalSince1970 - sample.sampledAt)
-        else { return nil }
-        return sample
+        func normalized(_ value: Double, from low: Double, to high: Double) -> Double {
+            high > low ? min(1, max(0, (value - low) / (high - low))) : 0
+        }
+        // Steady noise peaks about 11 dB over its average; start above that.
+        let peakLevel = normalized(peak, from: floor + 6, to: ceiling)
+        let averageLevel = normalized(average, from: floor, to: ceiling - 6)
+        let combined = averageLevel * 0.4 + peakLevel * 0.6
+        guard combined >= Self.noiseGate else { return .zero }
+        return RecordingAudioLevelReading(level: combined, peak: max(combined, peakLevel))
     }
+}
 
-    static func clear() {
-        guard let fileURL else { return }
-        try? FileManager.default.removeItem(at: fileURL)
+struct RecordingAudioLevelSample: Codable, Equatable, Sendable {
+    let sessionID: String
+    let level: Double
+    let peak: Double
+    let sampledAt: TimeInterval
+
+    init(sessionID: String, level: Double, peak: Double? = nil, sampledAt: TimeInterval) {
+        self.sessionID = sessionID
+        self.level = level
+        self.peak = peak ?? level
+        self.sampledAt = sampledAt
     }
+}
+
+enum RecordingAudioLevelStore {
+    /// How old a level sample may be and still be drawn.
+    static let freshnessWindow: ClosedRange<TimeInterval> = -0.1...0.35
 }

@@ -9,7 +9,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py dictation.py ./
+COPY main.py dictation.py provider_admin.py realtime.py ./
+COPY admin ./admin
 
 # Run as a non-root user. /data keeps the SQLite fallback usable in
 # development; production uses Postgres via DATABASE_URL.
@@ -20,4 +21,4 @@ ENV DATABASE_PATH=/data/voicetype.sqlite3
 USER appuser
 
 ENV PORT=8080
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT}"]

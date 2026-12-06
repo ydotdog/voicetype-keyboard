@@ -121,7 +121,10 @@ final class RecordingRecoveryQueue {
             legacyRequestID = nil
         }
         recordings.removeValue(forKey: id)
-        if recordings.isEmpty, FileManager.default.fileExists(atPath: directory.path) {
+        // Only an empty folder goes: one a recording could not be read from
+        // at launch is still in it, and stays for the next launch.
+        if recordings.isEmpty,
+           (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?.isEmpty == true {
             try? FileManager.default.removeItem(at: directory)
         }
     }
