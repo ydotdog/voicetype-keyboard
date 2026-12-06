@@ -178,4 +178,6 @@ def test_every_file_a_document_points_to_exists() -> None:
         named = re.findall(r"`((?:docs|backend|tests|scripts|website|deploy)/[\w./-]+\.\w+)`", text)
         missing += [f"{page.relative_to(ROOT)} -> {link}" for link in links if not (page.parent / link).exists()]
         missing += [f"{page.relative_to(ROOT)} -> {name}" for name in named if not (ROOT / name).exists()]
+        # A link into one person's disk opens for nobody else and goes stale unseen.
+        missing += [f"{page.relative_to(ROOT)} -> {link}" for link in re.findall(r"\]\((file:[^)\s]+)", text)]
     assert not missing, missing
