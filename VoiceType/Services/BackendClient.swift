@@ -102,16 +102,22 @@ enum BackendClient {
         let _: DeleteAccountResponse = try decode(data: data, response: response)
     }
 
+    /// Ends the session on the service, so the token is useless even where
+    /// this device could not remove it.
+    static func signOut(token: String) async throws {
+        guard let baseURL else { throw BackendClientError.missingBackendURL }
+        var request = URLRequest(url: baseURL.appending(path: "v1/auth/sign-out"))
+        request.httpMethod = "POST"
+        applyUserAuth(token, to: &request)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) || $0.statusCode == 401 }) == true
+        else { throw BackendClientError.invalidResponse }
+    }
+
     static func me(token: String) async throws -> MeResponse {
         guard let baseURL else { throw BackendClientError.missingBackendURL }
         var request = URLRequest(url: baseURL.appending(path: "v1/me"))
         applyUserAuth(token, to: &request)
-        return try await sendJSON(request)
-    }
-
-    static func products() async throws -> ProductCatalogResponse {
-        guard let baseURL else { throw BackendClientError.missingBackendURL }
-        let request = URLRequest(url: baseURL.appending(path: "v1/billing/products"))
         return try await sendJSON(request)
     }
 
@@ -319,19 +325,25 @@ enum BackendClient {
     }
 
     /// The service answers 409 with Retry-After while an earlier attempt with
-    /// the same request key is still being transcribed.
+    /// the same request key is still being transcribed, and 503 with
+    /// Retry-After when it is too busy to start this one just now.
     private struct EarlierAttemptPending: Error {
         let retryAfter: TimeInterval
         let error: BackendClientError
+        var isBusy: Bool { if case .httpError(503, _, _, _) = error { true } else { false } }
     }
 
+    /// How long an upload keeps asking a service that is only busy. Nothing
+    /// was started, so asking again is free.
+    static let busyPatience: TimeInterval = 12
+
     private static func earlierAttemptPending(data: Data, response: URLResponse) -> EarlierAttemptPending? {
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 409,
+        guard let httpResponse = response as? HTTPURLResponse, [409, 503].contains(httpResponse.statusCode),
               let header = httpResponse.value(forHTTPHeaderField: "Retry-After"),
               let seconds = TimeInterval(header.trimmingCharacters(in: .whitespaces)), seconds.isFinite, seconds >= 0
         else { return nil }
         return EarlierAttemptPending(retryAfter: seconds, error: .httpError(
-            status: 409, message: backendMessage(from: data), context: .general, code: backendErrorCode(from: data)))
+            status: httpResponse.statusCode, message: backendMessage(from: data), context: .general, code: backendErrorCode(from: data)))
     }
 
     /// Asks again after 1, 2, 4 then every 5 seconds, within the service's
@@ -341,12 +353,13 @@ enum BackendClient {
     ) async throws -> T {
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(max(0, patience))
+        let busyDeadline = clock.now + .seconds(max(patience, busyPatience))
         var delay: Duration = .seconds(1)
         while true {
             do {
                 return try await attempt()
             } catch let pending as EarlierAttemptPending {
-                let remaining = clock.now.duration(to: deadline)
+                let remaining = clock.now.duration(to: pending.isBusy ? busyDeadline : deadline)
                 guard remaining > .zero else { throw pending.error }
                 try await clock.sleep(for: min(delay, .seconds(max(1, pending.retryAfter)), remaining))
                 delay = min(delay * 2, .seconds(5))

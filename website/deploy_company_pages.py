@@ -2,7 +2,9 @@
 
 The remote operation snapshots the company site and Caddy configuration, checks
 all existing non-VoiceType file hashes, validates Caddy before reload, and verifies
-the public page bytes. No backend or container replacement is performed.
+the public page bytes. If any check fails after the new pages go live, the
+previous pages and the previous Caddy configuration are both put back
+(company_pages_switch.py). No backend or container replacement is performed.
 """
 from pathlib import Path
 import base64
@@ -13,17 +15,21 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "build/company-pages-20261002"
-OUTPUT.mkdir(parents=True, exist_ok=True)
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15",
        "-o", "HostKeyAlias=compute.1837820971458547537", "-o", "UserKnownHostsFile=/Users/kyleqi/.ssh/google_compute_known_hosts",
        "-i", "/Users/kyleqi/.ssh/google_compute_engine", "kq_apeonwheels_com@34.10.43.168"]
-archive = io.BytesIO()
-with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-    for item in sorted((ROOT / "website/voicetype").rglob("*")):
-        if item.is_file():
-            tar.add(item, arcname=str(item.relative_to(ROOT / "website/voicetype")))
-payload = base64.b64encode(archive.getvalue()).decode()
-remote = r'''
+
+
+def pages_payload():
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for item in sorted((ROOT / "website/voicetype").rglob("*")):
+            if item.is_file():
+                tar.add(item, arcname=str(item.relative_to(ROOT / "website/voicetype")))
+    return base64.b64encode(archive.getvalue()).decode()
+
+
+REMOTE = r'''
 import base64,hashlib,io,json,os,pathlib,shutil,subprocess,tarfile,time,urllib.request
 root=pathlib.Path('/opt/migration-20260917/apps/source/root/apeonwheels_source')
 config=pathlib.Path('/opt/voicetype/config/Caddyfile')
@@ -32,7 +38,7 @@ stamp=time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())
 backup=pathlib.Path('/opt/voicetype/backups')/('company-voicetype-'+stamp)
 backup.mkdir(mode=0o700,parents=True,exist_ok=False)
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
-def other_manifest():return {str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file() and p.relative_to(root).parts[0]!='voicetype'}
+def other_manifest():return {str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file() and p.relative_to(root).parts[0]!='voicetype' and not p.relative_to(root).parts[0].startswith('.voicetype-')}
 before=other_manifest()
 (backup/'other-pages-manifest.json').write_text(json.dumps(before,sort_keys=True,indent=2))
 with tarfile.open(backup/'company-site-before.tar.gz','w:gz') as tar:tar.add(root,arcname='apeonwheels_source')
@@ -65,11 +71,9 @@ with tarfile.open(fileobj=io.BytesIO(base64.b64decode(PAYLOAD)),mode='r:gz') as 
   path.parent.mkdir(parents=True,exist_ok=True)
   path.write_bytes(tar.extractfile(member).read())
   path.chmod(0o644)
-if target.exists():shutil.move(str(target),str(backup/'voicetype-before'))
-staging.rename(target)
-try:
- config.write_text(candidate)
- subprocess.run(['docker','exec',container,'caddy','reload','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'],check=True,capture_output=True,text=True)
+held=root/('.voicetype-before-'+stamp)
+def reload():subprocess.run(['docker','exec',container,'caddy','reload','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'],check=True,capture_output=True,text=True)
+def verify():
  time.sleep(1)
  pages=[]
  for path in sorted(target.rglob('*')):
@@ -90,21 +94,33 @@ try:
  assert other_manifest()==before,'An unrelated company file changed'
  for url in ['https://apeonwheels.com/','https://apeonwheels.com/guanxiang/privacy/','https://apeonwheels.com/moneyflow/privacy/','https://voicetype.y.dog/health']:
   with urllib.request.urlopen(url,timeout=25) as response:assert response.status==200,(url,response.status)
-except Exception:
- config.write_text(previous)
- subprocess.run(['docker','exec',container,'caddy','reload','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'],check=True,capture_output=True)
- raise
+ return pages,redirects
+pages,redirects=switch(target,staging,held,config,previous,candidate,reload,verify)
+if held.exists():shutil.move(str(held),str(backup/'voicetype-before'))
 result={'backup':str(backup),'pages':pages,'redirects':redirects,'unrelated_files_unchanged':len(before),'containers_restarted':False,'validated_at_utc':stamp}
 (backup/'verification.json').write_text(json.dumps(result,indent=2))
 print(json.dumps(result,indent=2))
 '''
-remote = "PAYLOAD=" + repr(payload) + "\n" + remote
-result = subprocess.run(SSH + ["sudo -n python3 -"], input=remote, text=True,
-                        capture_output=True, timeout=180)
-if result.returncode:
-    print(result.stdout[-2000:])
-    print(result.stderr[-2000:])
-    raise SystemExit(result.returncode)
-parsed = json.loads(result.stdout)
-(OUTPUT / "production-verification.json").write_text(json.dumps(parsed, indent=2))
-print(json.dumps(parsed, indent=2))
+
+
+def remote_source(payload):
+    """The script the server runs: the pages, the switch, then the steps above."""
+    switch = (ROOT / "website/company_pages_switch.py").read_text()
+    return "PAYLOAD=" + repr(payload) + "\n" + switch + "\n" + REMOTE
+
+
+def main():
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(SSH + ["sudo -n python3 -"], input=remote_source(pages_payload()), text=True,
+                            capture_output=True, timeout=180)
+    if result.returncode:
+        print(result.stdout[-2000:])
+        print(result.stderr[-2000:])
+        raise SystemExit(result.returncode)
+    parsed = json.loads(result.stdout)
+    (OUTPUT / "production-verification.json").write_text(json.dumps(parsed, indent=2))
+    print(json.dumps(parsed, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -46,7 +46,7 @@ struct DictationSettingsView: View {
                         }
                         .navigationTitle("Languages")
                         .navigationBarTitleDisplayMode(.inline)
-                        .tint(AppTheme.coral)
+                        .tint(AppTheme.accentDeep)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("Choose languages")
@@ -57,13 +57,13 @@ struct DictationSettingsView: View {
                 } header: {
                     Text("Languages you speak")
                 } footer: {
-                    Text("Choose up to 3 to help recognize short phrases. With none selected, VoiceType detects the language. Chinese follows your chosen writing style; speech is not translated.")
+                    Text("Up to 3. With none, the language is detected.")
                 }
 
                 Section {
                     Toggle("Learn from my corrections", isOn: $preferences.learnFromCorrections)
                 } footer: {
-                    Text("When you edit a transcript in History, VoiceType suggests words to remember and misheard spellings to fix in new transcripts. Nothing is saved until you choose it, and saved fixes keep working until you remove them. Text typed in other apps is not read or learned.")
+                    Text("Edit a transcript in History to get suggestions. Nothing is saved until you choose it.")
                 }
 
                 Section {
@@ -96,12 +96,12 @@ struct DictationSettingsView: View {
                 } header: {
                     Text("Personal vocabulary · \(preferences.words.count)/\(DictationPreferences.maximumWords)")
                 } footer: {
-                    Text("Saved for this account on this device. Up to 50 recent words are sent with a recording to improve recognition; misheard spellings stay on this device. Add the exact spelling you want, with 2–40 characters. Tap a word to manage what it fixes, or swipe to forget it.")
+                    Text("Up to 50 recent words are sent with each recording as spelling hints. Swipe to forget a word.")
                 }
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.background)
-            .tint(AppTheme.coral)
+            .tint(AppTheme.accentDeep)
             .navigationTitle("Dictation")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { ToolbarActionButton(title: "Done", systemImage: "checkmark", confirms: true) { dismiss() } } }
@@ -154,7 +154,7 @@ private struct VocabularyWordView: View {
                 Section {
                     Text(word.text).font(.title3.weight(.semibold)).textSelection(.enabled)
                 } footer: {
-                    Text(word.learned ? "Learned from a correction. Sent as a spelling hint with new recordings." : "Sent as a spelling hint with new recordings.")
+                    Text(word.learned ? "Learned from a correction." : "Sent as a spelling hint.")
                 }
                 Section {
                     ForEach(word.heardAs, id: \.self) { heard in
@@ -180,7 +180,7 @@ private struct VocabularyWordView: View {
                 } header: {
                     Text("Fixes in new transcripts")
                 } footer: {
-                    Text("When a new transcript has one of these as a whole word, VoiceType writes “\(word.text)” instead. Links and code are left as they are. Up to \(DictationPreferences.maximumVariants); they stay on this device.")
+                    Text("Replaced with “\(word.text)” in new transcripts. Up to \(DictationPreferences.maximumVariants).")
                 }
                 Section {
                     Button("Forget this word", role: .destructive) {
@@ -192,7 +192,7 @@ private struct VocabularyWordView: View {
         }
         .scrollContentBackground(.hidden)
         .background(AppTheme.background)
-        .tint(AppTheme.coral)
+        .tint(AppTheme.accentDeep)
         .navigationTitle("Saved word")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -243,7 +243,7 @@ struct TranscriptCorrectionView: View {
                 } header: {
                     Text("Transcript")
                 } footer: {
-                    Text("Saving updates History on this device; text already inserted in another app stays as it is.")
+                    Text("Text already inserted in another app stays as it is.")
                 }
                 if preferences.learnFromCorrections {
                     Section {
@@ -263,15 +263,15 @@ struct TranscriptCorrectionView: View {
                         Text("Learn from this edit")
                     } footer: {
                         Text(suggestions.isEmpty
-                             ? "Fix a misheard word or name above, and VoiceType suggests what to remember."
-                             : "Only what you turn on is saved. You can change it later in Languages & vocabulary.")
+                             ? "Fix a misheard word above to get suggestions."
+                             : "Only what you turn on is saved.")
                     }
                 }
                 if let error { Text(error).foregroundStyle(AppTheme.coral) }
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.background)
-            .tint(AppTheme.coral)
+            .tint(AppTheme.accentDeep)
             .navigationTitle("Edit & teach")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -332,7 +332,7 @@ struct TranscriptCorrectionView: View {
         let updated = TranscriptSnapshot(id: snapshot.id, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                                          createdAt: snapshot.createdAt, chargeText: snapshot.chargeText)
         // Never republish latest: doing so could insert an edited old clip in an unrelated field.
-        SharedTranscriptStore.history = SharedTranscriptStore.history.map { $0.id == updated.id ? updated : $0 }
+        SharedTranscriptStore.update(updated)
         onSave()
         dismiss()
     }
@@ -423,12 +423,12 @@ struct TranscriptionModelSettingsView: View {
                     Text(mode == .live ? "Upload model" : "Model")
                 } footer: {
                     Text((mode == .live ? "Used when Live can't be. " : "")
-                         + "Applies to new recordings; a retry keeps the model it was recorded with. Prices are estimates, and each transcript shows its actual charge.")
+                         + "Prices are estimates. Each transcript shows its actual charge.")
                 }
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.background)
-            .tint(AppTheme.coral)
+            .tint(AppTheme.accentDeep)
             .navigationTitle("Transcription")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { ToolbarActionButton(title: "Done", systemImage: "checkmark", confirms: true) { dismiss() } } }
@@ -497,13 +497,13 @@ struct TranscriptionModelSettingsView: View {
 
     static func caption(for mode: TranscriptionMode) -> String {
         switch mode {
-        case .afterRecording: "Uploads when you stop. The text appears all at once."
-        case .streaming: "Uploads when you stop. The text appears as it's transcribed."
-        case .live: "Sends audio while you speak, so the text appears as you talk. Costs more."
+        case .afterRecording: "Text appears when you stop."
+        case .streaming: "Text streams in after you stop."
+        case .live: "Text appears as you talk. Costs more."
         }
     }
 
-    static let liveFooter = "Live sends about 3 MB of audio a minute. Audio sent is charged at the live price, even if you cancel or the connection drops; if Live can't finish, the recording is also uploaded and charged with the model below. Low Data Mode uploads instead. OpenAI may keep live audio for up to 30 days for abuse monitoring."
+    static let liveFooter = "About 3 MB a minute. Audio sent is charged even if you cancel. If Live can't finish, the recording is also uploaded and charged with the model below. OpenAI may keep live audio for up to 30 days."
 
     /// The live models a new recording can use, or nil when it will be
     /// uploaded instead, as `DictationPreferences.resolvedLiveModel` decides.
@@ -519,8 +519,8 @@ struct TranscriptionModelSettingsView: View {
         var streams = mode == .streaming
         if mode == .live, offeredLive(in: catalog) == nil {
             notes.append(catalog == nil
-                ? "Live needs the service's model list. Until it loads, recordings upload when you stop."
-                : "Live isn't available right now, so recordings upload when you stop.")
+                ? "Loading Live. Until then, recordings upload when you stop."
+                : "Live is unavailable. Recordings upload when you stop.")
             streams = true
         }
         if streams, let catalog, !catalog.streamsPartialText(for: model) {
@@ -631,7 +631,7 @@ struct TranscriptionQuickSettings: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .tint(AppTheme.coral)
+        .tint(AppTheme.accentDeep)
         .onAppear(perform: reload)
         // Settings edits the same choices, and the model list is saved when it
         // refreshes; both land in the standard defaults.

@@ -1,20 +1,35 @@
-Turn speech into text in the apps you use every day.
+Say it. It's typed.
 
-VoiceType is a pay-as-you-go dictation keyboard for iPhone and iPad. Tap the keyboard microphone to open VoiceType and turn on the microphone, then return manually to your original app. Tap to record a clip, tap the waveform to finish, and keep the same text field open while your words are transcribed and inserted.
+VoiceType is a keyboard with one job: turning what you say into text, right where you are typing. Switch to it in Messages, Mail, Notes, or any app that accepts a keyboard, tap the microphone, and talk. Your words land in the text field. No switching apps, no copy and paste.
 
-YOUR WORDS, YOUR WORKFLOW
-Choose your preferred languages, including simplified or traditional Chinese, and add names or phrases to your personal vocabulary. Review and copy transcripts in History. Correct a transcript and choose a spelling to remember for future dictation. Failed recordings are saved on your device so you can retry or delete them.
+SPEAK THE WAY YOU LIKE
+• Tap to start and tap to finish, or hold to talk and let go.
+• Dictate for up to 10 minutes in one go: a quick reply or a whole page.
+• Turn on Live to watch your words appear as you talk, or get the finished text when you stop.
 
-CONTROL YOUR MICROPHONE SESSION
-Choose a 5-minute, 12-hour or untimed session. Your saved choice is used when you turn on the microphone from the keyboard. The microphone stays active in the background between clips so you can dictate repeatedly. Turn it off on VoiceType's Home screen. System interruptions can also end a session.
+IT LEARNS YOUR WORDS
+• Add names, places, and jargon to your personal vocabulary so they are spelled your way.
+• Correct a transcript once and VoiceType remembers the spelling.
+• Choose up to three of 18 languages, including English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, and Deutsch, or leave it on auto-detect.
 
-CLOUD TRANSCRIPTION
-VoiceType sends recorded clips, your language choices and vocabulary hints to its server and OpenAI for transcription. Temporary audio between clips is discarded locally and is not uploaded for transcription. VoiceType does not upload text you type in other apps. Review the privacy policy for details about processing and storage.
+NOTHING GETS LOST
+• History keeps your recent transcripts on your device, ready to copy again.
+• Lost your connection? The recording is saved on your device so you can retry later.
 
-PAY AS YOU GO
-Buy consumable credit packs through the App Store and use credit for transcription. No subscription or automatic top-up. Dictation requires Sign in with Apple, an internet connection, microphone permission, keyboard Full Access and sufficient credit.
+PAY ONLY FOR WHAT YOU USE
+• No subscription. Buy credit through the App Store and spend it as you dictate.
+• Credit never expires, and there is no automatic top-up.
+• Every transcript in History shows what it cost.
+• New accounts start with free credit, so you can try it before you buy.
 
-Third-party keyboards are unavailable in secure text fields and in apps that do not support them.
+PRIVATE BY DESIGN
+• The microphone is on only while you dictate. Nothing is recorded between clips.
+• VoiceType has no letter keys, so it cannot see what you type.
+• We do not keep your audio. Clips are sent to our server and to OpenAI to be transcribed; the privacy policy explains how each is handled.
+• No ads and no tracking.
+
+GOOD TO KNOW
+VoiceType needs Sign in with Apple, an internet connection, microphone permission, and credit. iOS requires Allow Full Access before a keyboard can use the microphone and the network. Third-party keyboards are unavailable in password fields and in some apps.
 
 Privacy: https://apeonwheels.com/voicetype/privacy/
 Support: https://apeonwheels.com/voicetype/support/

@@ -26,22 +26,22 @@ def page(title: str, description: str, body: str, section: str = "") -> str:
 </head><body><a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap top"><a class="brand" href="/">Apeonwheels</a><nav aria-label="VoiceType navigation">{nav}</nav></div></header>
 <main id="main" class="wrap">{body}</main>
-<footer><div class="wrap">© 2026 Apeonwheels Inc. · <a href="mailto:kq@apeonwheels.com">kq@apeonwheels.com</a></div></footer></body></html>
+<footer><div class="wrap">© 2026 Apeonwheels Inc. · <a href="mailto:kyleqi@apeonwheels.com">kyleqi@apeonwheels.com</a></div></footer></body></html>
 '''
 
 
 product = '''<h1>VoiceType</h1>
-<p class="lede">Turn speech into text in the apps you use on iPhone and iPad.</p>
-<p>VoiceType pairs a dictation keyboard with an app for microphone sessions, transcript history, and transcription credits. Sign in with Apple, enable the keyboard, and start speaking.</p>
-<div class="grid"><section class="card"><h2>Dictate from your keyboard</h2><p>Start and finish a spoken clip from VoiceType's keyboard. The transcript is inserted into the current text field.</p></section>
-<section class="card"><h2>Your words and languages</h2><p>Choose your languages and save names or phrases in a personal vocabulary to help recognize the words you use.</p></section>
-<section class="card"><h2>Keep useful transcripts</h2><p>Review and copy earlier transcriptions in History. Failed recordings stay on your device so you can retry or delete them.</p></section>
-<section class="card"><h2>Pay as you go</h2><p>Buy consumable transcription credit packs through the App Store. There is no recurring subscription or automatic refill.</p></section></div>
-<h2>How it works</h2><ol><li>Add VoiceType in iOS keyboard settings and allow Full Access.</li><li>Sign in and turn on the keyboard microphone in VoiceType. When it is off, the keyboard's microphone shortcut opens the app to start the session.</li><li>Return to your writing app, speak a clip, and tap again to finish.</li></ol>
-<p>Choose how long your microphone session lasts. You can return to VoiceType and turn it off at any time. Transcription requires a network connection and credit. Third-party keyboards are unavailable in some secure fields and apps.</p>
-<section class="notice"><h2 style="margin-top:0">Your speech and your privacy</h2><p>VoiceType sends the clips you submit, selected languages, and vocabulary hints to our server and OpenAI for transcription. Idle session audio stays on your device. We do not sell your data, track you across apps, or include advertising SDKs.</p><p>Read the <a href="/voicetype/privacy/">Privacy Policy</a> for data collection, retention, and account deletion details.</p></section>
-<h2>Need a hand?</h2><p>See the <a href="/voicetype/support/">setup guide and support</a>, or email <a href="mailto:kq@apeonwheels.com">kq@apeonwheels.com</a>.</p>
-<section class="lang-note" lang="zh-Hans"><h2>语音变文字，随时输入</h2><p>VoiceType 是 iPhone 和 iPad 上的语音转文字键盘。开启麦克风会话后，返回需要输入的 App，在键盘中开始和结束一句话，转写结果会插入输入框。你可以设置会话时长、管理语言和常用词汇，并在历史记录中查看转写或重试失败的录音。</p><p>语音转写需要网络和余额，音频及词汇提示由 VoiceType 与 OpenAI 处理。购买使用 App Store 点数包，没有自动续费。查看<a href="/voicetype/support/#简体中文帮助">中文帮助</a>。</p></section>'''
+<p class="lede">Say it. It's typed. A voice dictation keyboard for iPhone and iPad.</p>
+<p>Switch to the VoiceType keyboard in any app, tap the microphone, and speak. Your words appear in the text field you are in, without leaving the app.</p>
+<div class="grid"><section class="card"><h2>Dictate where you type</h2><p>Tap to start and tap to finish, or hold to talk and let go. The text is inserted into the current field.</p></section>
+<section class="card"><h2>Your words and languages</h2><p>Choose up to three languages and save names or phrases in a personal vocabulary so they are spelled the way you write them.</p></section>
+<section class="card"><h2>Nothing gets lost</h2><p>Copy earlier transcripts from History. If a clip cannot be transcribed, the recording stays on your device so you can retry.</p></section>
+<section class="card"><h2>Pay as you go</h2><p>Buy credit through the App Store and spend it as you dictate. No subscription, no automatic top-up, and credit does not expire.</p></section></div>
+<h2>How it works</h2><ol><li>Open VoiceType, sign in with Apple, and allow the microphone.</li><li>Turn on the VoiceType keyboard and Allow Full Access in iOS Settings.</li><li>In any app, hold the globe key, choose VoiceType, and speak.</li></ol>
+<p>Dictation needs an internet connection and credit. Third-party keyboards are unavailable in password fields and in some apps.</p>
+<section class="notice"><h2 style="margin-top:0">Your speech and your privacy</h2><p>The microphone is on only while you dictate. VoiceType sends each clip, your language choices, and vocabulary hints to our server and to OpenAI to be transcribed. We do not keep your audio. The keyboard has no letter keys and does not see what you type. We do not sell your data, track you across apps, or include advertising SDKs.</p><p>Read the <a href="/voicetype/privacy/">Privacy Policy</a> for details on data, AI providers, and account deletion.</p></section>
+<h2>Need a hand?</h2><p>See the <a href="/voicetype/support/">setup guide and support</a>, or email <a href="mailto:kyleqi@apeonwheels.com">kyleqi@apeonwheels.com</a>.</p>
+<section class="lang-note" lang="zh-Hans"><h2>开口说，文字就到</h2><p>VoiceType 是 iPhone 和 iPad 上的语音输入键盘。在任意 App 切换到 VoiceType 键盘，点一下麦克风开始说话，文字会直接输入到当前输入框，不需要离开正在使用的 App。你可以选择语言、保存常用的人名和词汇，并在历史记录中复制转写或重试失败的录音。</p><p>只有在录音时麦克风才会打开。语音转写需要网络和余额，音频由 VoiceType 服务器转交 OpenAI 处理，我们不保存音频。通过 App Store 购买点数包，没有订阅，不会自动续费。查看<a href="/voicetype/support/#简体中文帮助">中文帮助</a>。</p></section>'''
 
 SITE.mkdir(parents=True, exist_ok=True)
 (SITE / "index.html").write_text(page("VoiceType", "VoiceType, a speech-to-text keyboard for iPhone and iPad by Apeonwheels Inc.", product))

@@ -75,24 +75,12 @@ final class HomeSnapshotTests: XCTestCase {
             createdAt: now.addingTimeInterval(-240),
             chargeText: "112 credits"
         )]
-        let defaults = UserDefaults.standard
-        let savedDisplay = defaults.object(forKey: HistoryDisplay.fullTextKey)
-        defer {
-            if let savedDisplay {
-                defaults.set(savedDisplay, forKey: HistoryDisplay.fullTextKey)
-            } else {
-                defaults.removeObject(forKey: HistoryDisplay.fullTextKey)
-            }
-        }
-        for showsFullText in [false, true] {
-            defaults.set(showsFullText, forKey: HistoryDisplay.fullTextKey)
-            let content = HistoryContent(
-                history: longHistory, failedTranscriptions: [], retryingTranscriptionID: nil,
-                retryErrorMessage: nil, isSignedIn: true, copy: { _ in }, retry: { _ in }, delete: { _ in }
-            )
-            try await capture(content, tab: .history, name: "history-\(showsFullText ? "full" : "preview")-narrow",
-                              width: 320, height: 760, scheme: .light)
-        }
+        let content = HistoryContent(
+            history: longHistory, failedTranscriptions: [], retryingTranscriptionID: nil,
+            retryErrorMessage: nil, isSignedIn: true, copy: { _ in }, retry: { _ in }, delete: { _ in }
+        )
+        try await capture(content, tab: .history, name: "history-preview-narrow",
+                          width: 320, height: 760, scheme: .light)
     }
 
     func testCaptureDictationSettingsAndCorrection() async throws {
@@ -196,7 +184,7 @@ final class HomeSnapshotTests: XCTestCase {
             ("dark", CGFloat(390), CGFloat(844), ColorScheme.dark, DynamicTypeSize.large),
         ] {
             for state in Self.microphoneStates {
-                let content = HomeContent(microphone: state, hasNegativeBalance: false, errorMessage: nil,
+                let content = HomeContent(microphone: state, errorMessage: nil,
                                           allowMicrophone: {}, openSetup: {})
                 try await capture(content, tab: .home, name: "mic-\(state)-\(suffix)",
                                   width: width, height: height, scheme: scheme, typeSize: typeSize)
@@ -244,7 +232,7 @@ final class HomeSnapshotTests: XCTestCase {
                 ("accessibility", CGFloat(390), CGFloat(1400), ColorScheme.light, DynamicTypeSize.accessibility3),
                 ("dark", CGFloat(390), CGFloat(844), ColorScheme.dark, DynamicTypeSize.large),
             ] {
-                let home = HomeContent(microphone: .granted, hasNegativeBalance: false, errorMessage: nil,
+                let home = HomeContent(microphone: .granted, errorMessage: nil,
                                        transcriptionUserID: userID, allowMicrophone: {}, openSetup: {})
                 try await capture(home, tab: .home, name: "home-transcription-\(modeName)-\(suffix)",
                                   width: width, height: height, scheme: scheme, typeSize: typeSize)
@@ -282,7 +270,7 @@ final class HomeSnapshotTests: XCTestCase {
         )
         for size in Self.duoSizes {
             for state in Self.microphoneStates {
-                let home = HomeContent(microphone: state, hasNegativeBalance: false, errorMessage: nil,
+                let home = HomeContent(microphone: state, errorMessage: nil,
                                        allowMicrophone: {}, openSetup: {})
                 try await capture(home, tab: .home, name: "mic-\(state)-\(size.name)",
                                   width: size.width, height: size.height, scheme: .light)
@@ -299,20 +287,77 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
+    /// Every screen of the first-run guide, in the states a new user meets.
+    func testCaptureOnboardingSteps() async throws {
+        let account = AccountStore(backend: SnapshotAccountBackend())
+        let store = StoreKitService()
+        func step<Content: View>(_ content: Content, name: String, width: CGFloat = 390, height: CGFloat = 844,
+                                 scheme: ColorScheme = .dark, typeSize: DynamicTypeSize = .large) async throws {
+            try await capture(content.background(StageBackground()).environment(\.colorScheme, .dark), tab: .home, name: "onboarding-\(name)",
+                              width: width, height: height, scheme: scheme, standalone: true, typeSize: typeSize)
+        }
+        func keyboard(_ time: Double, done: Bool = false) -> KeyboardStepContent {
+            KeyboardStepContent(isComplete: done, showsManualConfirm: true, demoTime: time, openSettings: {}, confirmManually: {})
+        }
+        // The demos are drawn from a time, so each picture is one moment of the loop.
+        for time in [0.9, 1.75] {
+            try await step(MicrophoneStepContent(access: .undetermined, demoTime: time, allow: {}), name: "microphone-\(time)")
+        }
+        try await step(MicrophoneStepContent(access: .granted, isComplete: true, demoTime: 3, allow: {}), name: "microphone-done")
+        try await step(MicrophoneStepContent(access: .denied, demoTime: 1.5, allow: {}), name: "microphone-denied")
+        for time in [0.8, 1.42, 1.85, 3.1, 4.4, 5.2, 5.66, 7.2] {
+            try await step(keyboard(time), name: "keyboard-\(time)")
+        }
+        try await step(keyboard(1.42), name: "keyboard-light", scheme: .light)
+        try await step(keyboard(4.4), name: "keyboard-small", width: 375, height: 667)
+        try await step(keyboard(4.4), name: "keyboard-zoomed", width: 320, height: 568)
+        try await step(keyboard(4.4), name: "keyboard-accessibility", typeSize: .accessibility3)
+        try await step(CreditStepContent(store: store, account: account), name: "credit")
+        // The keyboard covers the lower part of the screen in this step.
+        for (name, phase, time) in [("switching", TryItPhase.switching, 1.2), ("switched", .switching, 2.2), ("stuck", .stuck, 1.2),
+                                    ("ready", .ready, 1.15), ("talking", .ready, 3.2)] {
+            try await step(TryItPreview(phase: phase, demoTime: time), name: "try-\(name)", height: 500)
+        }
+        try await step(TryItPreview(phase: .succeeded("I'm running five minutes late, start without me."), demoTime: 0),
+                       name: "try-success")
+        try await step(TryItPreview(phase: .switching, demoTime: 1.2), name: "try-switching-zoomed", width: 320, height: 300)
+
+        // The whole guide with its progress bar, on the keyboard step.
+        let suite = "onboarding-snapshot-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let onboarding = OnboardingCoordinator(defaults: defaults, readKeyboard: { .notAdded }, readFullAccess: { nil },
+                                               readHasDictated: { false }, observesKeyboard: false)
+        onboarding.refresh(microphone: .granted, hasLoadedBalance: true, balanceUSDMicros: 0)
+        onboarding.sessionBegan(userID: "snapshot", justSignedIn: true)
+        let recovery = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-snapshot-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: recovery) }
+        let recorder = RecordingController(recoveryDirectory: recovery, permissionRequest: { false })
+        try await step(OnboardingFlowView(onboarding: onboarding, account: account, store: store, recorder: recorder), name: "flow")
+
+        let home = HomeContent(microphone: .granted, needsKeyboardSetup: true, errorMessage: nil,
+                               allowMicrophone: {}, openSetup: {})
+        try await capture(home, tab: .home, name: "home-finish-setup", width: 390, height: 844, scheme: .light)
+    }
+
     func testCaptureSignInAndKeyboardSetup() async throws {
         let account = AccountStore(backend: SnapshotAccountBackend())
         let phoneSizes: [(name: String, width: CGFloat, height: CGFloat)] = [
             ("phone", 390, 844), ("small", 375, 667), ("zoomed", 320, 568),
         ]
+        let checklist = SetupChecklistView(
+            snapshot: OnboardingSnapshot(microphone: .granted, keyboard: .notAdded, hasLoadedBalance: true, balanceUSDMicros: 0),
+            balanceText: "0 credits", demoTime: 4.4, allowMicrophone: {}, addCredit: {}, close: {}
+        )
         for size in phoneSizes + Self.duoSizes {
-            try await capture(SignInScreen(openKeyboardSetup: {}).environmentObject(account), tab: .home,
+            try await capture(SignInScreen(heroTime: 2.6).environmentObject(account), tab: .home,
                               name: "signin-\(size.name)", width: size.width, height: size.height, scheme: .light, standalone: true)
-            try await capture(KeyboardSetupScreen(close: {}), tab: .home,
+            try await capture(checklist, tab: .home,
                               name: "setup-\(size.name)", width: size.width, height: size.height, scheme: .light, standalone: true)
         }
-        try await capture(SignInScreen(openKeyboardSetup: {}).environmentObject(account), tab: .home,
+        try await capture(SignInScreen(heroTime: 2.6).environmentObject(account), tab: .home,
                           name: "signin-dark", width: 390, height: 844, scheme: .dark, standalone: true)
-        try await capture(SignInScreen(openKeyboardSetup: {}).environmentObject(account), tab: .home,
+        try await capture(SignInScreen(heroTime: 2.6).environmentObject(account), tab: .home,
                           name: "signin-accessibility", width: 390, height: 844, scheme: .light, standalone: true,
                           typeSize: .accessibility3)
     }
@@ -414,7 +459,7 @@ final class HomeSnapshotTests: XCTestCase {
         }
 
         for state in Self.microphoneStates {
-            let home = HomeContent(microphone: state, hasNegativeBalance: false, errorMessage: nil,
+            let home = HomeContent(microphone: state, errorMessage: nil,
                                    allowMicrophone: {}, openSetup: {})
             try await page(home, tab: .home, name: "mic-\(state)")
         }
@@ -429,8 +474,12 @@ final class HomeSnapshotTests: XCTestCase {
                 .toast("Copied", bottomPadding: 16)
         }
         try await page(toast, tab: .history, name: "toast", standalone: true)
-        try await page(SignInScreen(openKeyboardSetup: {}).environmentObject(account), tab: .home, name: "signin", standalone: true)
-        try await page(KeyboardSetupScreen(close: {}), tab: .home, name: "setup", standalone: true)
+        try await page(SignInScreen(heroTime: 2.6).environmentObject(account), tab: .home, name: "signin", standalone: true)
+        try await page(
+            SetupChecklistView(snapshot: OnboardingSnapshot(microphone: .granted, keyboard: .added, fullAccessSeenAt: Date(),
+                                                            hasLoadedBalance: true, balanceUSDMicros: 1_000_000),
+                               balanceText: "100,000 credits", allowMicrophone: {}, addCredit: {}, close: {}),
+            tab: .home, name: "setup", standalone: true)
         // The app presents these three as sheets. Here each fills the window, which
         // is enough to show where the system puts their bar buttons.
         try await page(DictationSettingsView(userID: userID), tab: .settings, name: "dictation", standalone: true)
@@ -591,7 +640,7 @@ final class HomeSnapshotTests: XCTestCase {
 }
 
 @MainActor
-private struct SnapshotAccountBackend: AccountBackend {
+struct SnapshotAccountBackend: AccountBackend {
     enum UnexpectedCall: Error { case liveOperation }
 
     func signInWithApple(identityToken: String, authorizationCode: String?, email: String?, fullName: String?) async throws -> AuthResponse {
@@ -604,5 +653,17 @@ private struct SnapshotAccountBackend: AccountBackend {
 
     func deleteAccount(token: String) async throws {
         throw UnexpectedCall.liveOperation
+    }
+}
+
+/// The try-it step at a fixed phase, without the keyboard watching.
+private struct TryItPreview: View {
+    let phase: TryItPhase
+    var demoTime: Double?
+    @State private var text = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TryItContent(phase: phase, text: $text, isFocused: $isFocused, demoTime: demoTime, finish: {})
     }
 }

@@ -33,13 +33,6 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>VoiceType connects to your configured transcription backend.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>VoiceType uses the microphone to turn your speech into text while you dictate with the VoiceType keyboard.</string>
 	<key>UIApplicationSceneManifest</key>

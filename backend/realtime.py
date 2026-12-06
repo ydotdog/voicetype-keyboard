@@ -26,6 +26,8 @@ AUDIO_FORMAT = "pcm_s16le_24000_mono"
 SAMPLE_RATE = 24_000
 BYTES_PER_SECOND = SAMPLE_RATE * 2
 MAX_FRAME_BYTES = 32 * 1024
+# The app sends ten frames a second.
+MAX_FRAMES_PER_SECOND = 50
 MAX_TEXT_MESSAGE_CHARS = 32 * 1024
 MAX_AUDIO_SECONDS = 600
 # The app sends 100 ms frames as it records, after one burst of what it
@@ -127,8 +129,9 @@ async def open_upstream(url: str, api_key: str) -> AsyncIterator[Any]:
 def duration_seconds(usage: Any) -> float:
     if isinstance(usage, dict) and usage.get("type") == "duration":
         value = usage.get("seconds")
-        # The range also leaves out NaN, infinity and integers too large for a float.
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= sys.float_info.max:
+        # No turn is longer than a clip. The range also leaves out NaN, infinity and
+        # a figure that would bill someone for audio they cannot have sent.
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= MAX_AUDIO_SECONDS:
             return float(value)
     return 0.0
 
@@ -265,7 +268,7 @@ class TranscriptAssembler:
     def completed(self, item: str, transcript: str, seconds: float) -> None:
         self._see(item)
         self.finished[item] = transcript
-        self.usage_seconds += seconds
+        self.usage_seconds = min(self.usage_seconds + seconds, float(MAX_AUDIO_SECONDS))
         self.version += 1
 
     def all_done(self) -> bool:
@@ -348,7 +351,7 @@ class RealtimeRelay:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _read_client(self) -> None:
-        received = 0
+        received = frames = 0
         while True:
             try:
                 message = await self.websocket.receive()
@@ -358,14 +361,18 @@ class RealtimeRelay:
             frame = message.get("bytes") if message["type"] == "websocket.receive" else None
             if frame is not None:
                 received += len(frame)
-                allowed = (INGEST_RATE * (time.monotonic() - self.started) + INGEST_BURST_SECONDS) * BYTES_PER_SECOND
+                frames += 1
+                recordable = INGEST_RATE * (time.monotonic() - self.started) + INGEST_BURST_SECONDS
+                allowed = recordable * BYTES_PER_SECOND
                 if not frame or len(frame) % 2 or len(frame) > MAX_FRAME_BYTES:
                     self.inbox.put_nowait(("error", protocol_error("Audio frames must be 16-bit PCM up to 32 KB.")))
                     return
                 if received > MAX_AUDIO_SECONDS * BYTES_PER_SECOND + MAX_FRAME_BYTES:
                     self.inbox.put_nowait(("error", too_long_error()))
                     return
-                if received > allowed:
+                # Each frame becomes a message to the provider, so the same audio cut
+                # into tiny frames is a flood of them.
+                if received > allowed or frames > recordable * MAX_FRAMES_PER_SECOND:
                     self.inbox.put_nowait(("error", protocol_error("Audio is arriving faster than it can be recorded.")))
                     return
             self.inbox.put_nowait(("client", message))

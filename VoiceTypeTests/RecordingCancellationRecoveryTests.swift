@@ -31,11 +31,25 @@ struct RecordingCancellationRecoveryTests {
 
     /// What the backend returns for a silent clip.
     private let noSpeech = BackendClientError.httpError(
-        status: 422, message: "No speech was detected in this recording. Nothing was charged.",
+        status: 422, message: "No speech was detected in this recording. The audio was still processed and charged.",
         context: .general, code: "no_speech")
     /// The same response from a backend that predates `code`.
     private let uncodedSilence = BackendClientError.httpError(
-        status: 422, message: "No speech was detected in this recording. Nothing was charged.", context: .general)
+        status: 422, message: "No speech was detected in this recording. The audio was still processed and charged.", context: .general)
+
+    @Test func aRetryCopyLeftByAnAppThatWasEndedIsRemovedAtTheNextStart() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("retry-copies-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copies = ["voicetype-history-source-1.m4a", "voicetype-history-clip-2.m4a"].map(directory.appendingPathComponent)
+        let other = directory.appendingPathComponent("something-else.m4a")
+        for file in copies + [other] { try Data("audio".utf8).write(to: file) }
+
+        RecordingController.removeLeftoverRetryCopies(in: directory)
+
+        #expect(copies.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        #expect(FileManager.default.fileExists(atPath: other.path))
+    }
 
     @Test func theAppAsksForTheMicrophoneOnBehalfOfTheKeyboard() async throws {
         let fixture = try CaptureFixture()

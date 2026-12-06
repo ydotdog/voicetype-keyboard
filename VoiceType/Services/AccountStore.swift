@@ -9,6 +9,10 @@ final class AccountStore: ObservableObject {
     private let emailKey = "accountEmail"
     private let userIDKey = "accountUserID"
     private let retainedTranscriptsKey = "accountRetainedTranscripts"
+    /// Set from sign-out until a new session is stored. While it is set, a
+    /// token found in the Keychain is one that could not be deleted, not a
+    /// session.
+    private let signedOutKey = "accountSignedOut"
     private let backend: any AccountBackend
     private var balanceRevision: UInt64 = 0
     private var profileRequestRevision: UInt64 = 0
@@ -22,6 +26,9 @@ final class AccountStore: ObservableObject {
     @Published private(set) var email: String
     @Published private(set) var balanceText: String
     @Published private(set) var balanceUSDMicros: Int
+    /// False until the server has reported this session's balance, so a
+    /// balance of zero is not mistaken for "out of credit" while it loads.
+    @Published private(set) var hasLoadedBalance = false
     @Published var errorMessage: String?
     @Published var isLoading = false
 
@@ -41,9 +48,24 @@ final class AccountStore: ObservableObject {
         balanceRefreshTask?.cancel()
     }
 
+    /// Stores the session token. Tests replace it to make the Keychain refuse.
+    var saveToken: (String) -> Bool = { token in
+        KeychainStore.save(token, service: "com.kyleqi.voicetype.account", account: "userToken")
+    }
+
+    /// Removes the session token; false when the Keychain refused.
+    var deleteToken: () -> Bool = {
+        KeychainStore.delete(service: "com.kyleqi.voicetype.account", account: "userToken")
+    }
+
     init(backend: any AccountBackend = LiveAccountBackend()) {
         self.backend = backend
-        let storedToken = KeychainStore.read(service: keychainService, account: tokenAccount) ?? ""
+        var storedToken = KeychainStore.read(service: keychainService, account: tokenAccount) ?? ""
+        if !storedToken.isEmpty, UserDefaults.standard.bool(forKey: signedOutKey) {
+            // Left behind by a sign-out the Keychain refused. Try once more.
+            KeychainStore.delete(service: keychainService, account: tokenAccount)
+            storedToken = ""
+        }
         if storedToken == Self.previewToken {
             KeychainStore.delete(service: keychainService, account: tokenAccount)
             UserDefaults.standard.removeObject(forKey: userIDKey)
@@ -64,7 +86,9 @@ final class AccountStore: ObservableObject {
         if token.isEmpty {
             retainTranscriptsForAuthenticationExpiry()
             SharedTranscriptStore.clear()
+            SharedTranscriptStore.use(owner: nil)
         } else if !userID.isEmpty {
+            SharedTranscriptStore.use(owner: userID)
             restoreRetainedTranscripts(for: userID)
         }
         shareSessionWithKeyboard()
@@ -74,10 +98,10 @@ final class AccountStore: ObservableObject {
     /// session and dictation settings.
     private func shareSessionWithKeyboard() {
         guard isSignedIn, !isPreviewMode, !userID.isEmpty else {
-            KeyboardCredentialStore.clear()
+            KeyboardCredentialStore.withdraw()
             return
         }
-        KeyboardCredentialStore.save(KeyboardCredential(token: token, userID: userID))
+        KeyboardCredentialStore.share(KeyboardCredential(token: token, userID: userID))
         KeyboardDictationMirror.sync(userID: userID)
     }
 
@@ -146,15 +170,46 @@ final class AccountStore: ObservableObject {
     }
 
     #if DEBUG
-    func grantDeveloperCreditIfAvailable(amountUSDMicros: Int = 20_000_000) async {
-        guard isSignedIn, !isPreviewMode, balanceUSDMicros < 1_000_000 else { return }
+    /// What a request for test credit came to, so the button in Settings can
+    /// say why nothing changed.
+    enum DeveloperCreditOutcome: Equatable {
+        case granted
+        case notSignedIn
+        case balanceSufficient
+        case notConfigured
+        case superseded
+        case failed(String)
+
+        var message: String {
+            switch self {
+            case .granted: "Test credit added."
+            case .notSignedIn: "Sign in to add test credit."
+            case .balanceSufficient: "No credit added: the balance is already 1,000,000 credits or more."
+            case .notConfigured: "No credit added: this build has no VoiceTypeDevCreditKey."
+            case .superseded: "No credit added: the account changed while the request was running."
+            case let .failed(reason): "No credit added: \(reason)"
+            }
+        }
+    }
+
+    /// The key that lets a debug build ask the backend for test credit, when
+    /// the build was given one.
+    static var developerCreditKey: String? {
         guard
             let key = Bundle.main.object(forInfoDictionaryKey: "VoiceTypeDevCreditKey") as? String,
             !key.isEmpty,
             !key.hasPrefix("$(")
         else {
-            return
+            return nil
         }
+        return key
+    }
+
+    @discardableResult
+    func grantDeveloperCreditIfAvailable(amountUSDMicros: Int = 20_000_000) async -> DeveloperCreditOutcome {
+        guard isSignedIn, !isPreviewMode else { return .notSignedIn }
+        guard balanceUSDMicros < 1_000_000 else { return .balanceSufficient }
+        guard let key = Self.developerCreditKey else { return .notConfigured }
         let requestSession = sessionID
         let requestToken = token
 
@@ -164,30 +219,47 @@ final class AccountStore: ObservableObject {
                 token: requestToken,
                 key: key
             )
-            guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
+            guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return .superseded }
             scheduleBalanceRefresh()
+            return .granted
         } catch {
-            guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
+            guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return .superseded }
             errorMessage = error.localizedDescription
+            return .failed(error.localizedDescription)
         }
     }
     #endif
 
     func apply(auth: AuthResponse) {
+        // The session is published only once the device has stored it. A sign-in
+        // that works until the app restarts, and then comes back with no token or
+        // with an older token under the new account's ID, is worse than a
+        // sign-in that fails and says so. The older session is removed too, so
+        // nothing half replaced is left behind.
+        guard saveToken(auth.token) else {
+            signOut(preservePendingRecording: true)
+            errorMessage = "VoiceType couldn't save your sign-in on this device. Restart the device, then sign in again."
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: signedOutKey)
         balanceRefreshTask?.cancel()
         balanceRefreshTask = nil
         isLoading = false
         shouldDiscardPendingRecording = false
         sessionID = UUID()
         if userID != auth.user.id {
+            // The keyboard loses the old session before the old history goes,
+            // so a result it is still waiting for cannot land in the new one.
+            KeyboardCredentialStore.withdraw()
             SharedTranscriptStore.clear()
+            TranscriptPasteboard.clearCopiedTranscript()
         }
         token = auth.token
         userID = auth.user.id
         email = auth.user.email ?? ""
-        KeychainStore.save(auth.token, service: keychainService, account: tokenAccount)
         UserDefaults.standard.set(auth.user.id, forKey: userIDKey)
         UserDefaults.standard.set(email, forKey: emailKey)
+        SharedTranscriptStore.use(owner: auth.user.id)
         restoreRetainedTranscripts(for: auth.user.id)
         shareSessionWithKeyboard()
         apply(balance: auth.balance)
@@ -200,17 +272,24 @@ final class AccountStore: ObservableObject {
         if let userEmail = user.email {
             UserDefaults.standard.set(userEmail, forKey: emailKey)
         }
+        // Also removes a result the keyboard wrote for an account that has
+        // since left this device and could not take back.
+        SharedTranscriptStore.use(owner: user.id)
         shareSessionWithKeyboard()
     }
 
     func apply(balance: BalancePayload) {
         balanceRevision &+= 1
+        hasLoadedBalance = true
         balanceUSDMicros = balance.balanceUSDMicros
         balanceText = balance.formatted
         SharedAccountStore.balanceText = balanceText
     }
 
-    func deleteAccount() async {
+    /// `settlingPurchases` delivers purchases still on their way to this
+    /// account and returns why deleting must wait, if one could not be: once
+    /// the account is gone, it could never be credited.
+    func deleteAccount(settlingPurchases: () async -> String? = { nil }) async {
         guard !isLoading else { return }
         // Preview/local sessions have no server account; just clear local state.
         guard isSignedIn, !isPreviewMode else {
@@ -223,6 +302,12 @@ final class AccountStore: ObservableObject {
         let requestSession = sessionID
         let requestToken = token
         defer { if sessionID == requestSession { isLoading = false } }
+        if let refusal = await settlingPurchases() {
+            guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
+            errorMessage = refusal
+            return
+        }
+        guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
         do {
             try await backend.deleteAccount(token: requestToken)
             guard matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
@@ -235,6 +320,13 @@ final class AccountStore: ObservableObject {
     }
 
     func signOut(preservePendingRecording: Bool = false) {
+        // The service ends the session too; the device not managing to forget
+        // the token then cannot bring the session back. An expired session
+        // has nothing left to end.
+        if !token.isEmpty, !preservePendingRecording, !isPreviewMode {
+            let backend = backend, ended = token
+            Task { await backend.signOut(token: ended) }
+        }
         balanceRefreshTask?.cancel()
         balanceRefreshTask = nil
         if preservePendingRecording {
@@ -251,12 +343,19 @@ final class AccountStore: ObservableObject {
         email = ""
         balanceText = "0 credits"
         balanceUSDMicros = 0
+        hasLoadedBalance = false
+        // Before the shared history is cleared: see apply(auth:).
+        shareSessionWithKeyboard()
         SharedAccountStore.balanceText = ""
         SharedTranscriptStore.clear()
-        KeychainStore.delete(service: keychainService, account: tokenAccount)
+        SharedTranscriptStore.use(owner: nil)
+        TranscriptPasteboard.clearCopiedTranscript()
+        // The Keychain may refuse to delete. The mark keeps the token from
+        // being taken for a session at the next start.
+        UserDefaults.standard.set(true, forKey: signedOutKey)
+        _ = deleteToken()
         UserDefaults.standard.removeObject(forKey: userIDKey)
         UserDefaults.standard.removeObject(forKey: emailKey)
-        shareSessionWithKeyboard()
     }
 
     // Keep expired-session history outside the shared keyboard container. It is
@@ -285,12 +384,9 @@ final class AccountStore: ObservableObject {
         guard let retained = try? JSONDecoder().decode(RetainedTranscripts.self, from: data),
               retained.userID == userID else { return }
         SharedTranscriptStore.latest = retained.latest
-        SharedTranscriptStore.history = retained.history
+        SharedTranscriptStore.restore(retained.history)
     }
 
-    private static func formatCredits(_ credits: Int) -> String {
-        "\(credits.formatted()) credits"
-    }
 }
 
 @MainActor
@@ -298,6 +394,11 @@ protocol AccountBackend {
     func signInWithApple(identityToken: String, authorizationCode: String?, email: String?, fullName: String?) async throws -> AuthResponse
     func me(token: String) async throws -> MeResponse
     func deleteAccount(token: String) async throws
+    func signOut(token: String) async
+}
+
+extension AccountBackend {
+    func signOut(token: String) async {}
 }
 
 struct LiveAccountBackend: AccountBackend {
@@ -311,5 +412,9 @@ struct LiveAccountBackend: AccountBackend {
 
     func deleteAccount(token: String) async throws {
         try await BackendClient.deleteAccount(token: token)
+    }
+
+    func signOut(token: String) async {
+        try? await BackendClient.signOut(token: token)
     }
 }

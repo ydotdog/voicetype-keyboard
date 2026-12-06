@@ -322,7 +322,6 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
 /// Writes the captured samples as the same kind of AAC file the app records,
 /// and measures them for the keyboard's waveform.
 final class KeyboardClipWriter {
-    let url: URL
     private var file: AVAudioFile?
     private let format: AVAudioFormat
     private var frames: Int64 = 0
@@ -330,7 +329,6 @@ final class KeyboardClipWriter {
 
     init(url: URL, sampleRate: Double) throws {
         guard sampleRate.isFinite, (8_000...96_000).contains(sampleRate) else { throw CocoaError(.fileWriteUnknown) }
-        self.url = url
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: sampleRate,

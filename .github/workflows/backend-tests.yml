@@ -1,0 +1,36 @@
+name: Backend tests
+
+# Runs the server's tests and the release packaging checks on the Python
+# version production uses. The packaging checks read files all over the
+# repository, so this runs on every push; it takes a few minutes.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest
+    # Ubuntu 24.04 ships Python 3.12, the version in backend/Dockerfile.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install the server's dependencies
+        run: |
+          python3 --version
+          python3 -m venv backend/.venv
+          backend/.venv/bin/pip install --no-cache-dir -r backend/requirements-dev.txt
+      - name: Run the tests
+        run: backend/.venv/bin/python -m pytest -q backend/tests tests

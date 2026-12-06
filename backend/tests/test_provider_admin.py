@@ -1,8 +1,6 @@
-import json
 import logging
 from dataclasses import replace
 from html.parser import HTMLParser
-from pathlib import Path
 
 import httpx
 import pytest

@@ -33,6 +33,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private let returnButton = UIButton(type: .system)
     private let deleteButton = UIButton(type: .system)
     private let nextKeyboardButton = UIButton(type: .system)
+    /// Letters, numbers and punctuation, shown while Full Access is off.
+    let typingView = KeyboardTypingView()
     private let keyFeedback = UIImpactFeedbackGenerator(style: .light)
     private let actionFeedback = UIImpactFeedbackGenerator(style: .medium)
     private var deleteRepeatTimer: Timer?
@@ -52,6 +54,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     /// False once the field no longer ends with `liveText`: the user typed or
     /// moved the cursor, so the keyboard stops rewriting it.
     private var liveTextFollowsField = true
+    /// The field has shown this clip's text before the cursor at least once.
+    private var liveTextSeenInField = false
     /// When a press on the main control started a clip. A press held past
     /// `holdToTalkThreshold` ends the clip on release; a quick tap leaves it
     /// recording until the next tap.
@@ -142,6 +146,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         refreshKeyboardState()
+        updateTypingShift()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -150,7 +155,10 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         // current keyboard, which can still be the previous one at load time.
         hasDictationKey = true
         isKeyboardVisible = true
+        // The app cannot ask iOS about Full Access; this is how it learns.
+        if hasFullAccess { KeyboardPresenceStore.recordFullAccess() }
         refreshKeyboardState()
+        updateTypingShift()
         prepareHaptics()
         startRefreshing()
     }
@@ -158,6 +166,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         nextKeyboardButton.isHidden = !needsInputModeSwitchKey
+        typingView.nextKeyboardButton.isHidden = !needsInputModeSwitchKey
         updateKeyboardChrome()
     }
 
@@ -231,7 +240,47 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         setupActionArea()
         setupOpenAppLink()
         setupBottomRow()
+        setupTypingView()
         applyPalette()
+    }
+
+    /// Without Full Access iOS gives the keyboard no microphone and no
+    /// network, so it cannot dictate. It types instead.
+    private func setupTypingView() {
+        typingView.isHidden = true
+        contentView.addSubview(typingView)
+        let leading = typingView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor)
+        leading.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            typingView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            typingView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            typingView.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            typingView.widthAnchor.constraint(lessThanOrEqualToConstant: 620),
+            leading
+        ])
+        typingView.insertText = { [weak self] text in
+            guard let self else { return }
+            self.updateDocumentContext()
+            guard self.activeDocumentIdentifier != nil else { return }
+            self.textDocumentProxy.insertText(text)
+        }
+        typingView.deleteBackward = { [weak self] in
+            guard let self else { return }
+            self.updateDocumentContext()
+            guard self.activeDocumentIdentifier != nil else { return }
+            self.textDocumentProxy.deleteBackward()
+        }
+        typingView.insertReturn = { [weak self] in self?.returnTapped() }
+        typingView.keyFeedback = { [weak self] in self?.playKeyFeedback() }
+        typingView.nextKeyboardButton.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        typingView.nextKeyboardButton.isHidden = !needsInputModeSwitchKey
+    }
+
+    private func updateTypingShift() {
+        guard !hasFullAccess else { return }
+        let capitalization = textDocumentProxy.autocapitalizationType ?? .sentences
+        typingView.updateAutomaticShift(contextBefore: textDocumentProxy.documentContextBeforeInput,
+                                        capitalizesSentences: capitalization != .none)
     }
 
     private func updateKeyboardChrome() {
@@ -842,9 +891,19 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         // Not signed in, or the microphone isn't allowed yet: the app fixes both.
         let microphoneOff = hasFullAccess && !dictatesLocally
         openAppController?.view.isHidden = !microphoneOff
-        actionControl.isHidden = microphoneOff
+        // Full Access off: the typing keys take the whole keyboard.
+        let typing = !uiState.hasFullAccess
+        if typing, typingView.isHidden {
+            typingView.reset()
+            updateTypingShift()
+        }
+        typingView.isHidden = !typing
+        topRow.isHidden = typing
+        promptLabel.isHidden = typing || (promptLabel.text ?? "").isEmpty
+        bottomRow.isHidden = typing
+        actionControl.isHidden = microphoneOff || typing
         let needsDocument = dictatesLocally && localPhase == .idle
-        let isBusy = localPhase == .transcribing
+        let isBusy = localPhase == .transcribing && localDictation?.canStopWaiting != true
         // A finger still holding the control must be able to let go of it.
         actionControl.isEnabled = pressStartedClipAt != nil
             || (!isBusy && (!needsDocument || hasDocumentContext) && !microphoneOff)
@@ -854,12 +913,14 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         setPasteKeyShown(uiState.showsPaste)
         let helperText = actionNotice?.text ?? defaultHelperText()
         helperLabel.text = actionNotice?.text
-        helperLabel.isHidden = actionNotice?.text.isEmpty != false
+        helperLabel.isHidden = typing || actionNotice?.text.isEmpty != false
         // Reserve explanation space only when it is actually needed. Normal
         // recording stays compact, with the waveform near the keyboard center.
         let showsNotice = !helperLabel.isHidden
         helperHeightConstraint?.constant = showsNotice ? 32 : 0
-        keyboardHeightConstraint?.constant = keyboardHeight + (showsNotice ? 36 : 0)
+        keyboardHeightConstraint?.constant = typing
+            ? KeyboardTypingView.preferredHeight
+            : keyboardHeight + (showsNotice ? 36 : 0)
 
         actionControl.accessibilityHint = helperText
         if !hasFullAccess {
@@ -871,7 +932,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             // show the processing state. Long clips can take a while to
             // transcribe, so the user must never be left staring at the
             // "recording" wave wondering if it is still capturing.
-            setStatusAction(systemName: "waveform", title: "Transcribing", accessibilityLabel: "Transcribing", tintColor: palette.live)
+            setStatusAction(systemName: "waveform", title: "Transcribing",
+                            accessibilityLabel: localDictation?.canStopWaiting == true ? "Transcribing. Tap to stop waiting" : "Transcribing",
+                            tintColor: palette.live)
         } else if localPhase == .recording {
             setStatusAction(title: "", accessibilityLabel: "Tap to finish recording", tintColor: palette.live, showsWave: true)
         } else {
@@ -894,7 +957,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         var text = localPhase != .idle ? localDictation?.partialText ?? "" : ""
         let target = localInsertionDocumentIdentifier
         if !text.isEmpty, hasFullAccess, let target, target == activeDocumentIdentifier,
-           target == visibleDocumentIdentifier(), typeLive(text) {
+           target == visibleDocumentIdentifier(),
+           typeLive(Self.liveDraft(partial: text, typed: liveText)) {
             text = ""
         }
         guard (promptLabel.text ?? "") != text else { return }
@@ -906,6 +970,20 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private func resetLiveText() {
         liveText = ""
         liveTextFollowsField = true
+        liveTextSeenInField = false
+    }
+
+    /// The whole text to type for a partial. A long clip's partial carries
+    /// only its end, marked with a leading "…": that end is joined onto what is
+    /// already typed, so the start of the dictation is never deleted. When the
+    /// two cannot be lined up the typed text stays as it is until the final
+    /// transcript replaces it.
+    static func liveDraft(partial: String, typed: String) -> String {
+        guard partial.hasPrefix("…") else { return partial }
+        let tail = partial.dropFirst()
+        let anchor = tail.prefix(24)
+        guard !anchor.isEmpty, let match = typed.range(of: anchor, options: .backwards) else { return typed }
+        return String(typed[..<match.lowerBound] + tail)
     }
 
     /// Removes draft text typed by this clip when it ends without a
@@ -924,12 +1002,19 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         guard liveTextFollowsField else { return false }
         let previous = liveText
         guard previous != text else { return true }
-        if !previous.isEmpty, let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty {
+        if !previous.isEmpty {
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
             let overlap = min(before.count, previous.count)
-            guard before.suffix(overlap) == previous.suffix(overlap) else {
+            // A selection would be deleted by the rewrite. Nothing before the
+            // cursor means it moved or the field was cleared, unless this
+            // field never reports its text at all.
+            let moved = !(textDocumentProxy.selectedText ?? "").isEmpty
+                || (before.isEmpty ? liveTextSeenInField : before.suffix(overlap) != previous.suffix(overlap))
+            guard !moved else {
                 liveTextFollowsField = false
                 return false
             }
+            if !before.isEmpty { liveTextSeenInField = true }
         }
         let shared = zip(previous, text).prefix { $0 == $1 }.count
         // Inserting calls back into this controller; it must already see the new text.
@@ -1058,19 +1143,30 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         let canEditTargetField = hasFullAccess && target != nil
             && visibleDocumentIdentifier() == target && activeDocumentIdentifier == target
         switch outcome {
-        case let .transcript(text):
+        case let .transcript(text, userID):
             // Only into the field the clip was finished in. Anywhere else the
-            // text is in History, where the user can copy it.
+            // text is in History, where the user can copy it. And only while
+            // the app is still on the account that dictated it: its draft is
+            // taken out of the field otherwise.
             if canEditTargetField {
-                typeFinal(text)
+                if localDictation?.isCurrentAccount(userID) == true {
+                    typeFinal(text)
+                } else {
+                    removeLiveText()
+                }
+            } else if localDictation?.isCurrentAccount(userID) == true {
+                showNotice("The text field changed — your text is in History", for: 4)
             }
         case .discarded:
             if canEditTargetField { removeLiveText() }
+        case .tooShort:
+            if canEditTargetField { removeLiveText() }
+            showNotice("Too short — start talking once the mic is on", for: 3)
         case .noSpeech:
             if canEditTargetField { removeLiveText() }
-            showNotice("No speech detected — nothing charged", for: 4)
-        case let .failed(message):
-            if canEditTargetField { removeLiveText() }
+            showNotice("No speech detected — audio still charged", for: 4)
+        case let .failed(message, keepsDraft):
+            if canEditTargetField, !keepsDraft { removeLiveText() }
             showNotice(message, for: 4)
         case .captureUnavailable:
             if canEditTargetField { removeLiveText() }
@@ -1083,13 +1179,14 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     @objc private func actionTapped() {
         updateDocumentContext()
         guard localPhase != .transcribing || !hasFullAccess else {
+            if localDictation?.canStopWaiting == true { localDictation?.stopWaiting() }
             updateUI()
             return
         }
         actionNotice = nil
 
         if !hasFullAccess {
-            actionNotice = .status("Settings → General → Keyboard → Keyboards → VoiceType → Allow Full Access.")
+            actionNotice = .status(KeyboardTypingView.fullAccessPath + ".")
         } else if localPhase == .starting || localPhase == .recording {
             stopClip()
         } else if dictatesLocally {
@@ -1286,15 +1383,13 @@ private final class KeyboardActionControl: UIControl {
     }
 }
 
-private struct KeyboardPalette {
+struct KeyboardPalette {
     let keySurface = UIColor.voiceType(light: .white,
                                        dark: UIColor(red: 0.173, green: 0.173, blue: 0.184, alpha: 1))
     let keyGray = UIColor.voiceType(light: UIColor(red: 0.714, green: 0.741, blue: 0.788, alpha: 1),
                                     dark: UIColor(red: 0.231, green: 0.231, blue: 0.242, alpha: 1))
     let ink = UIColor.voiceType(light: UIColor(red: 0.102, green: 0.110, blue: 0.122, alpha: 1),
                                 dark: UIColor(red: 0.945, green: 0.949, blue: 0.957, alpha: 1))
-    let disabledInk = UIColor.voiceType(light: UIColor(red: 0.102, green: 0.110, blue: 0.122, alpha: 0.48),
-                                        dark: UIColor(red: 0.945, green: 0.949, blue: 0.957, alpha: 0.38))
     let inkSoft = UIColor.voiceType(light: UIColor(red: 0.243, green: 0.263, blue: 0.294, alpha: 1),
                                     dark: UIColor(red: 0.760, green: 0.768, blue: 0.792, alpha: 1))
     let muted = UIColor.voiceType(light: UIColor(red: 0.408, green: 0.439, blue: 0.486, alpha: 1),
@@ -1395,10 +1490,6 @@ final class KeyboardAudioWaveformView: UIView {
 
     var renderedBarHeights: [CGFloat] {
         barLayers.map(\.bounds.height)
-    }
-
-    var renderedBarOpacities: [Float] {
-        barLayers.map(\.opacity)
     }
 
     override var intrinsicContentSize: CGSize {

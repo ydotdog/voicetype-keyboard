@@ -63,8 +63,6 @@ struct RecordingAudioLevelSample: Codable, Equatable, Sendable {
         self.peak = peak ?? level
         self.sampledAt = sampledAt
     }
-
-    var date: Date { Date(timeIntervalSince1970: sampledAt) }
 }
 
 enum RecordingAudioLevelStore {

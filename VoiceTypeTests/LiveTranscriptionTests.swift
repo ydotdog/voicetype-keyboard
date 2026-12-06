@@ -10,7 +10,7 @@ import Testing
 struct LiveTranscriptionTests {
     private let ownerID = "dddddddd-1111-4444-8888-dddddddddddd"
     private static let cancelMessage = #"{"type":"cancel"}"#
-    private static let noSpeechDetail = "No speech was detected in this recording. Nothing was charged."
+    private static let noSpeechDetail = "No speech was detected in this recording. The audio was still processed and charged."
 
     // MARK: Messages
 
@@ -370,12 +370,12 @@ struct LiveTranscriptionTests {
             #expect(TranscriptionModelSettingsView.note(for: mode, model: nil, in: catalog) == nil)
         }
 
-        let unavailable = "Live isn't available right now, so recordings upload when you stop."
+        let unavailable = "Live is unavailable. Recordings upload when you stop."
         #expect(TranscriptionModelSettingsView.note(for: .live, model: nil, in: Self.catalog(available: false)) == unavailable)
         #expect(TranscriptionModelSettingsView.note(for: .live, model: nil, in: Self.catalog(live: nil)) == unavailable)
         #expect(TranscriptionModelSettingsView.note(for: .live, model: nil, in: Self.catalog(live: [])) == unavailable)
         #expect(TranscriptionModelSettingsView.note(for: .live, model: nil, in: nil)
-                == "Live needs the service's model list. Until it loads, recordings upload when you stop.")
+                == "Loading Live. Until then, recordings upload when you stop.")
         #expect(TranscriptionModelSettingsView.note(for: .streaming, model: nil, in: nil) == nil)
 
         let whisper = TranscriptionModelOption(

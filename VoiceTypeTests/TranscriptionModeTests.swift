@@ -36,6 +36,29 @@ struct TranscriptionModeTests {
         #expect(Date().timeIntervalSince(started) >= 0.9)
     }
 
+    @Test func anUploadToABusyServiceIsSentAgainInsteadOfFailing() async throws {
+        let id = UUID()
+        let file = try Self.recordingFile()
+        let session = Self.stubSession()
+        defer {
+            session.invalidateAndCancel()
+            PendingUploadStub.shared.clear(id)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let busy = try JSONSerialization.data(withJSONObject: ["detail": "Transcription service is busy. Please retry shortly."])
+        let finished = try Data(Self.transcriptJSON(id: "after-busy", transcript: "Sent again.").utf8)
+        PendingUploadStub.shared.stub(id, [
+            .init(status: 503, retryAfter: "1", body: busy),
+            .init(status: 200, retryAfter: nil, body: finished),
+        ])
+        // No patience asked for: busy is not an earlier attempt, and costs nothing to ask again.
+        let response = try await BackendClient.transcribe(
+            fileURL: file, duration: 2, token: "upload-test-token", requestID: id, session: session
+        )
+        #expect(response.id == "after-busy")
+        #expect(PendingUploadStub.shared.requests(for: id).count == 2)
+    }
+
     @Test func anImpatientUploadReportsTheEarlierAttemptStillRunning() async throws {
         let id = UUID()
         let file = try Self.recordingFile()
@@ -140,9 +163,9 @@ struct TranscriptionModeTests {
             #expect(TranscriptionModelSettingsView.note(for: mode, model: nil, in: nil) == nil)
         }
         #expect(TranscriptionModelSettingsView.note(for: .live, model: nil, in: catalog)
-                == "Live isn't available right now, so recordings upload when you stop.")
+                == "Live is unavailable. Recordings upload when you stop.")
         #expect(TranscriptionModelSettingsView.note(for: .live, model: nil, in: nil)
-                == "Live needs the service's model list. Until it loads, recordings upload when you stop.")
+                == "Loading Live. Until then, recordings upload when you stop.")
 
         let whisper = TranscriptionModelOption(
             id: "whisper-1", name: "Whisper", recommended: false, streaming: false, retiresOn: nil,

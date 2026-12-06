@@ -144,16 +144,24 @@ def test_silent_clip_reports_no_speech_instead_of_an_outage(tmp_path, monkeypatc
         )
         balance = client.get("/v1/me", headers=user["headers"])
     assert response.status_code == 422, response.text
-    # Older builds still read the same `detail`; newer builds discard on `code`.
-    assert response.json() == {
-        "detail": "No speech was detected in this recording. Nothing was charged.",
-        "code": "no_speech",
-    }
-    assert balance.json()["balance"]["balance_usd_micros"] == 1_000_000
+    assert response.json() == {"detail": "No speech was detected in this recording. The audio was still processed and charged.", "code": "no_speech"}
+    # The provider processed the audio, so the clip is charged once and saved.
+    charged = 1_000_000 - balance.json()["balance"]["balance_usd_micros"]
+    assert charged > 0
     with main.db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM credit_reservations").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM transcription_requests").fetchone()[0] == 0
+        assert [tuple(row) for row in conn.execute("SELECT transcript, cost_usd_micros FROM transcriptions")] == [("", charged)]
+    # A retry of the same clip is answered the same way and is not charged again.
+    with TestClient(main.app) as client:
+        again = client.post(
+            "/v1/transcriptions", headers={**user["headers"], "Idempotency-Key": "silent-clip"},
+            data={"audio_seconds": "1"}, files={"file": ("clip.m4a", b"fake audio", "audio/m4a")},
+        )
+        after = client.get("/v1/me", headers=user["headers"])
+    assert (again.status_code, again.json()["code"]) == (422, "no_speech")
+    assert 1_000_000 - after.json()["balance"]["balance_usd_micros"] == charged
+    with main.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0] == 1
 
 
 def test_other_unprocessable_requests_are_not_reported_as_silence(tmp_path, monkeypatch):
@@ -516,3 +524,160 @@ def test_existing_apple_grant_allows_signin_without_new_code(tmp_path, monkeypat
     assert response.json()["user"]["id"] == original["payload"]["user"]["id"]
     with main.db() as conn:
         assert conn.execute("SELECT apple_refresh_token FROM users").fetchone()[0] == "previously-exchanged-grant"
+
+
+def test_silent_upload_is_charged_through_the_real_provider_path(tmp_path, monkeypatch):
+    """The provider answers with empty text and still bills the audio. Nothing
+    here replaces transcribe_audio, so the whole path from provider reply to
+    ledger is covered."""
+    import httpx
+    from test_billing import auth, load_main
+    main = load_main(tmp_path, monkeypatch)
+
+    async def ten_seconds(audio):
+        return 10.0
+    monkeypatch.setattr(main, "measure_audio_duration", ten_seconds)
+    monkeypatch.setattr(main, "require_openai_key", lambda: None)
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"text": "  ", "usage": {"type": "duration", "seconds": 10}})
+    original = httpx.AsyncClient
+    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+
+    def balance(client, user):
+        return client.get("/v1/me", headers=user["headers"]).json()["balance"]["balance_usd_micros"]
+
+    with TestClient(main.app) as client:
+        user = auth(client, "silent-uploader")
+        fund(client, user)
+        before = balance(client, user)
+        post = lambda: client.post("/v1/transcriptions", headers={**user["headers"], "Idempotency-Key": "silent-1"},
+                                   data={"audio_seconds": "10"}, files={"file": ("c.m4a", b"fake", "audio/m4a")})
+        first = post()
+        assert first.status_code == 422 and first.json()["code"] == "no_speech"
+        charged = before - balance(client, user)
+        assert charged == main.calculate_cost(model=first.headers.get("x-model") or main.service_default_model(),
+                                              audio_seconds=10.0, transcript="", input_tokens=None, output_tokens=None)[0]
+        assert charged > 0
+        # The app's retry of the same clip neither calls the provider nor charges again.
+        again = post()
+        assert again.status_code == 422 and again.json()["code"] == "no_speech"
+        assert before - balance(client, user) == charged and len(calls) == 1
+
+
+def test_upload_waiting_for_the_database_does_not_stop_other_requests(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    main = load_main(tmp_path, monkeypatch)
+    async def provider(*args, **kwargs):
+        return {"text": "ok"}
+    monkeypatch.setattr(main, "transcribe_audio", provider)
+    entered, gate = threading.Event(), threading.Event()
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        lock_user = main.lock_user
+
+        def held_lock(conn, user_id):
+            # Another transaction holds this user's row: the upload has to wait.
+            if not gate.is_set():
+                entered.set()
+                gate.wait(10)
+            lock_user(conn, user_id)
+
+        monkeypatch.setattr(main, "lock_user", held_lock)
+        results = []
+        upload = threading.Thread(target=lambda: results.append(transcribe(client, alice)))
+        upload.start()
+        try:
+            assert entered.wait(5)
+            started = time.monotonic()
+            # Every request is dispatched by the event loop, which the wait must leave free.
+            assert client.get("/health").status_code == 200
+            assert time.monotonic() - started < 3
+        finally:
+            gate.set()
+            upload.join(15)
+    assert [result.status_code for result in results] == [200]
+
+
+def test_a_logged_failure_names_the_error_without_quoting_it(tmp_path, monkeypatch):
+    """A database or provider error can quote a transcript or a token in its
+    message. Neither log format writes the message."""
+    main = load_main(tmp_path, monkeypatch)
+    import logging
+    import sys
+
+    def fail():
+        try:
+            raise ValueError("Failing row contains (zebra transcript)")
+        except ValueError as cause:
+            raise RuntimeError("Bearer zebra-token") from cause
+
+    try:
+        fail()
+    except RuntimeError:
+        record = logging.LogRecord("voicetype.api", logging.ERROR, __file__, 1, "request_failed", (), sys.exc_info())
+    for formatter in (main.JsonExtraFormatter(), main.MessageFreeFormatter("%(levelname)s %(message)s")):
+        line = formatter.format(record)
+        record.exc_text = None
+        assert "zebra" not in line
+        assert "RuntimeError" in line and "ValueError" in line and "in fail" in line
+    monkeypatch.setenv("LOG_FORMAT", "text")
+    main.configure_logging()
+    assert all(isinstance(handler.formatter, main.MessageFreeFormatter) for handler in logging.getLogger().handlers)
+
+
+def test_account_answers_are_never_cached(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        assert client.get("/v1/me", headers=alice["headers"]).headers["cache-control"] == "no-store"
+        assert client.get("/v1/me").headers["cache-control"] == "no-store"
+
+
+def test_a_retry_of_a_finished_clip_is_answered_without_decoding_it_again(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    calls, decodes = [], []
+    async def provider(*args, **kwargs):
+        calls.append(True)
+        return {"text": "saved words"}
+    measure = main.measure_audio_duration
+    async def counted(audio):
+        decodes.append(True)
+        return await measure(audio)
+    monkeypatch.setattr(main, "transcribe_audio", provider)
+    monkeypatch.setattr(main, "measure_audio_duration", counted)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        fund(client, user)
+        first = transcribe_key(client, user, "clip-1")
+        again = transcribe_key(client, user, "clip-1")
+        # Different audio under the same key is still refused, after decoding.
+        other = transcribe_key(client, user, "clip-1", audio=b"other audio")
+    assert first.status_code == again.status_code == 200
+    assert again.json() == first.json()
+    assert other.status_code == 409
+    assert (len(calls), len(decodes)) == (1, 2)
+
+
+def test_provider_calls_share_one_connection_pool_while_the_service_runs(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    seen = []
+
+    async def two_calls():
+        for _ in range(2):
+            async with main.provider_http() as client:
+                seen.append(client)
+
+    with TestClient(main.app) as client:
+        client.portal.call(two_calls)
+        shared = seen[0]
+        assert seen[1] is shared and not shared.is_closed
+    # Closed with the service; a call outside it gets a client of its own.
+    assert shared.is_closed
+    asyncio.run(two_calls())
+    assert seen[2] is not shared and seen[2].is_closed

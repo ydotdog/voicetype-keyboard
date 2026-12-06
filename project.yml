@@ -41,9 +41,6 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
         NSMicrophoneUsageDescription: VoiceType uses the microphone to turn your speech into text while you dictate with the VoiceType keyboard.
-        NSLocalNetworkUsageDescription: VoiceType connects to your configured transcription backend.
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
         VoiceTypeBackendURL: $(VOICETYPE_BACKEND_URL)
         VoiceTypeDevCreditKey: $(VOICETYPE_DEV_CREDIT_KEY)
         VoiceTypeAppGroup: $(VOICETYPE_APP_GROUP)
@@ -133,6 +130,7 @@ targets:
     sources:
       - path: VoiceTypeKeyboardTests
       - path: VoiceTypeKeyboard/KeyboardViewController.swift
+      - path: VoiceTypeKeyboard/KeyboardTypingView.swift
       - path: VoiceTypeKeyboard/KeyboardLocalDictation.swift
       - path: VoiceTypeKeyboard/KeyboardVoiceCapture.swift
       - path: VoiceTypeKeyboardShared

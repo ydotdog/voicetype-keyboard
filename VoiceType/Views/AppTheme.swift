@@ -4,7 +4,6 @@ import UIKit
 enum AppTheme {
     static let background = Color(uiColor: .systemGroupedBackground)
     static let surface = Color(uiColor: .secondarySystemGroupedBackground)
-    static let surface2 = Color(uiColor: .tertiarySystemGroupedBackground)
     static let ink = Color(uiColor: .label)
     static let inkSoft = Color(uiColor: .secondaryLabel)
     static let secondary = Color(uiColor: .secondaryLabel)
@@ -15,19 +14,13 @@ enum AppTheme {
     /// The deep green that fills primary controls. It stays the same in dark mode,
     /// where `accentDeep` turns amber, so a light label remains readable on it.
     static let primaryControl = Color(red: 0.290, green: 0.337, blue: 0.239)
-    static let accentTint = accent.opacity(0.16)
     static let coral = dynamicColor(light: UIColor(red: 0.812, green: 0.290, blue: 0.125, alpha: 1),
                                     dark: UIColor(red: 0.941, green: 0.380, blue: 0.184, alpha: 1))
-    static let mint = accentDeep
     static let border = ink.opacity(0.12)
     static let borderSoft = ink.opacity(0.07)
 
     static func serif(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .serif)
-    }
-
-    static func sans(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        .system(size: size, weight: weight, design: .default)
     }
 
     private static func dynamicColor(light: UIColor, dark: UIColor) -> Color {
@@ -72,13 +65,16 @@ struct VoiceTypeLogo: View {
 }
 
 struct VoiceTypeMark: View {
+    /// The five bars of the waveform. Set it when the mark sits on a filled
+    /// background, where the label colour would not stand out.
+    var barColor = AppTheme.ink
     private let barHeights: [CGFloat] = [10, 18, 24, 16, 8]
 
     var body: some View {
         HStack(alignment: .center, spacing: 3) {
             ForEach(Array(barHeights.enumerated()), id: \.offset) { _, height in
                 Capsule(style: .continuous)
-                    .fill(AppTheme.ink)
+                    .fill(barColor)
                     .frame(width: 2.5, height: height)
             }
 

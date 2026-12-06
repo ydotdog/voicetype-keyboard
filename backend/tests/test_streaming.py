@@ -14,7 +14,7 @@ from test_billing import auth, load_main
 from test_reliability import fund
 
 TOKEN_USAGE = {"type": "tokens", "input_tokens": 1_000, "output_tokens": 100, "total_tokens": 1_100}
-NO_SPEECH = {"detail": "No speech was detected in this recording. Nothing was charged.", "code": "no_speech"}
+NO_SPEECH = {"detail": "No speech was detected in this recording. The audio was still processed and charged.", "code": "no_speech"}
 UNAVAILABLE = "Transcription service is temporarily unavailable. Try again."
 REQUEST_FAILED = "Transcription provider request failed."
 INVALID_DATA = "Transcription provider returned invalid data."
@@ -259,8 +259,11 @@ def test_silent_clip_without_text_is_an_ordinary_no_speech_error(tmp_path, monke
         balance = client.get("/v1/me", headers=user["headers"])
     assert response.status_code == 422, response.text
     assert response.json() == NO_SPEECH
-    assert balance.json()["balance"]["balance_usd_micros"] == 1_000_000
-    assert ledger(main) == NOTHING_SAVED
+    # A silent clip was processed by the provider, so it is charged and saved.
+    charged = 1_000_000 - balance.json()["balance"]["balance_usd_micros"]
+    debits, counts = ledger(main)
+    assert charged > 0 and [amount for amount, _ in debits] == [-charged]
+    assert counts == {"transcriptions": 1, "credit_reservations": 0, "transcription_requests": 1}
 
 
 def test_silence_after_blank_deltas_ends_the_stream_with_no_speech(tmp_path, monkeypatch):
@@ -272,7 +275,9 @@ def test_silence_after_blank_deltas_ends_the_stream_with_no_speech(tmp_path, mon
         response = stream_request(client, user, key="silent-clip")
     assert response.status_code == 200, response.text
     assert sse_events(response.text) == [("delta", {"delta": " "}), ("error", {"status": 422, **NO_SPEECH})]
-    assert ledger(main) == NOTHING_SAVED
+    debits, counts = ledger(main)
+    assert len(debits) == 1 and debits[0][0] < 0
+    assert counts == {"transcriptions": 1, "credit_reservations": 0, "transcription_requests": 1}
 
 
 @pytest.mark.parametrize("failure, status, detail", [
@@ -445,3 +450,15 @@ def test_provider_json_answer_to_a_stream_request_is_used_as_is(tmp_path, monkey
     deltas, payload = stream_from_provider(main, "gpt-transcribe")
     assert deltas == []
     assert payload["text"] == "Whole clip."
+
+
+def test_provider_stream_that_ends_with_empty_text_is_returned_for_charging(tmp_path, monkeypatch):
+    """A silent clip is billed by the provider. The reply must reach the code
+    that charges it instead of being thrown away as an error."""
+    main = load_main(tmp_path, monkeypatch)
+    body = (b'data: {"type":"transcript.text.done","text":"",'
+            b'"usage":{"type":"tokens","input_tokens":40,"output_tokens":0,"total_tokens":40}}\n\n')
+    use_provider_response(monkeypatch, main, 200, "text/event-stream", body)
+    deltas, payload = stream_from_provider(main)
+    assert deltas == [] and payload["text"] == ""
+    assert main.extract_usage(payload) == (40, 0)

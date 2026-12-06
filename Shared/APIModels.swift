@@ -23,26 +23,6 @@ struct BalancePayload: Codable {
     }
 }
 
-struct ProductCatalogResponse: Decodable {
-    let products: [CreditProduct]
-}
-
-struct CreditProduct: Codable, Identifiable {
-    let id: String
-    let displayName: String
-    let creditUSDMicros: Int
-    let creditUnits: Int?
-    let subtitle: String
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case displayName = "display_name"
-        case creditUSDMicros = "credit_usd_micros"
-        case creditUnits = "credit_units"
-        case subtitle
-    }
-}
-
 struct StoreKitTransactionRequest: Encodable {
     let signedTransaction: String
 
@@ -62,13 +42,11 @@ struct DevCreditRequest: Encodable {
 struct PurchaseCreditResponse: Decodable {
     let balance: BalancePayload
     let grantedUSDMicros: Int
-    let grantedCreditUnits: Int?
     let alreadyProcessed: Bool
 
     enum CodingKeys: String, CodingKey {
         case balance
         case grantedUSDMicros = "granted_usd_micros"
-        case grantedCreditUnits = "granted_credit_units"
         case alreadyProcessed = "already_processed"
     }
 }

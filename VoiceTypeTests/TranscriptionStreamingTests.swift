@@ -154,14 +154,14 @@ struct TranscriptionStreamingTests {
         defer { stub.cleanUp() }
         StubTransport.shared.expect([.init(chunks: [
             event("delta", #"{"delta":" "}"#),
-            event("error", #"{"status":422,"detail":"No speech was detected. Nothing was charged.","code":"no_speech"}"#),
+            event("error", #"{"status":422,"detail":"No speech was detected. The audio was still charged.","code":"no_speech"}"#),
         ])], for: stub.requestID)
         let error = await #expect(throws: BackendClientError.self) { try await stub.transcribe() }
         #expect(stub.heard.updates.isEmpty)
         #expect(error?.isNoSpeech == true)
         guard case let .httpError(status, message, _, _) = error else { return }
         #expect(status == 422)
-        #expect(message == "No speech was detected. Nothing was charged.")
+        #expect(message == "No speech was detected. The audio was still charged.")
     }
 
     @Test func failureAfterHeardTextIsReportedWithoutATranscript() async throws {

@@ -10,7 +10,9 @@ final class StoreKitService: ObservableObject {
 
     private var updatesTask: Task<Void, Never>?
     private let syncCoordinator = PurchaseSyncCoordinator()
-    private var submittingTransactions: Set<UInt64> = []
+    /// One delivery per transaction: a purchase and the App Store's update
+    /// stream both report it, and the second waits for the first.
+    private var deliveries: [UInt64: Task<Void, Error>] = [:]
 
     deinit {
         updatesTask?.cancel()
@@ -161,6 +163,23 @@ final class StoreKitService: ObservableObject {
         }
     }
 
+    /// Delivers what is still on its way to the account, and says why the
+    /// account cannot be deleted yet if a purchase of it is still undelivered.
+    func purchaseWaitingBeforeDeletion(account: AccountStore) async -> String? {
+        if account.appAccountToken == nil { await account.refresh() }
+        guard let mine = account.appAccountToken else {
+            return "Your account hasn't loaded yet. Connect to the internet and try again."
+        }
+        await syncUnfinishedTransactions(account: account)
+        for await verification in Transaction.unfinished {
+            if case let .verified(transaction) = verification,
+               transaction.appAccountToken == mine, transaction.revocationDate == nil {
+                return "A purchase hasn't been added to your credit yet. Connect to the internet and try again, so it isn't lost."
+            }
+        }
+        return nil
+    }
+
     func checkPurchases(account: AccountStore) async {
         guard account.isSignedIn, !account.isPreviewMode else {
             errorMessage = "Sign in before checking purchases."
@@ -186,7 +205,13 @@ final class StoreKitService: ObservableObject {
 
     private func submit(_ verification: VerificationResult<Transaction>, account: AccountStore) async throws {
         let transaction = try checkVerified(verification)
-        guard ProductIDs.all.contains(transaction.productID), transaction.revocationDate == nil else { return }
+        guard ProductIDs.all.contains(transaction.productID) else { return }
+        guard transaction.revocationDate == nil else {
+            // A refunded purchase has nothing to deliver. Finishing it stops
+            // the App Store from reporting it at every launch.
+            await transaction.finish()
+            return
+        }
         guard StoreKitTransactionPolicy.canCredit(
             productID: transaction.productID,
             transactionAccount: transaction.appAccountToken,
@@ -198,21 +223,34 @@ final class StoreKitService: ObservableObject {
                 signedInAccount: account.appAccountToken
             )
         }
-        guard submittingTransactions.insert(transaction.id).inserted else {
-            throw StoreKitError.verificationInProgress
+        if let running = deliveries[transaction.id] {
+            try await running.value
+            return
         }
-        defer { submittingTransactions.remove(transaction.id) }
+        let delivery = Task { try await self.deliver(transaction, jws: verification.jwsRepresentation, account: account) }
+        deliveries[transaction.id] = delivery
+        defer { deliveries[transaction.id] = nil }
+        try await delivery.value
+    }
 
+    private func deliver(_ transaction: Transaction, jws: String, account: AccountStore) async throws {
         let requestSession = account.sessionID
         let requestToken = account.token
         let response = try await BackendClient.submitStoreKitTransaction(
-            jws: verification.jwsRepresentation,
+            jws: jws,
             token: requestToken
         )
         if account.matchesSession(requestSession, token: requestToken) {
             account.scheduleBalanceRefresh()
             errorMessage = nil
-            statusMessage = response.alreadyProcessed ? "Your purchase has already been added to your balance." : "Credit added to your balance."
+            if response.alreadyProcessed {
+                statusMessage = "Your purchase has already been added to your balance."
+            } else if response.grantedUSDMicros == 0 {
+                // The server records a sandbox purchase without adding credit.
+                statusMessage = "Test purchase completed. Test purchases don't add credit."
+            } else {
+                statusMessage = "Credit added to your balance."
+            }
         }
         // Finish only after the server confirms the grant. If the account changed
         // while waiting, the original account still received the credit safely.
@@ -253,7 +291,6 @@ enum StoreKitError: LocalizedError {
     case differentAccount
     case unlinkedPurchase
     case accountNotLoaded
-    case verificationInProgress
 
     var errorDescription: String? {
         switch self {
@@ -265,8 +302,6 @@ enum StoreKitError: LocalizedError {
             "An unfinished purchase isn't linked to a VoiceType account, so its credit can't be added automatically. Contact support through VoiceType's App Store page."
         case .accountNotLoaded:
             "Your VoiceType account hasn't loaded yet, so credit from an unfinished purchase can't be added. Check your connection, then check purchases again. You do not need to buy it again."
-        case .verificationInProgress:
-            "A purchase is still being verified. Wait a moment, then check purchases again. You do not need to buy it again."
         }
     }
 }

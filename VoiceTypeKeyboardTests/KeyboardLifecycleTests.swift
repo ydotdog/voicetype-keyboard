@@ -37,7 +37,10 @@ struct KeyboardLifecycleTests {
             let pasteboard = try privatePasteboard()
             defer { UIPasteboard.remove(withName: pasteboard.name) }
             pasteboard.string = "Copied text"
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceTypeUIReview", isDirectory: true)
+            // STORE_ASSETS is set by scripts/render_store_screenshots.sh, which
+            // builds the App Store screenshots from these images.
+            let directory = ProcessInfo.processInfo.environment["STORE_ASSETS"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? FileManager.default.temporaryDirectory.appendingPathComponent("VoiceTypeUIReview", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             // 466, 669 and 951 pt approximate iPhone Duo: closed, open in
             // portrait and open in landscape.
@@ -476,24 +479,83 @@ struct KeyboardLifecycleTests {
         }
     }
 
-    @Test func withoutFullAccessBasicKeysWorkAndMicrophoneShowsManualInstructions() throws {
+    /// App Review 4.4.1: the keyboard must be useful with Full Access off.
+    @Test func withoutFullAccessTheKeyboardTypes() throws {
         try withCleanStores {
             let controller = FixtureKeyboardController()
             controller.fullAccess = false
             controller.proxy.testDocumentIdentifier = UUID()
             try withVisibleController(controller) {
-                let action = try control("keyboard.primaryAction", in: controller)
-                #expect(action.isEnabled)
-                #expect(action.accessibilityLabel == "Show Full Access instructions")
-                tap(action)
-                #expect(action.accessibilityHint?.contains("Settings → General → Keyboard") == true)
-                #expect(controller.fixture.capture.startCount == 0)
-                try control("keyboard.return", in: controller).sendActions(for: .touchUpInside)
-                try control("keyboard.delete", in: controller).sendActions(for: .touchUpInside)
-                #expect(controller.proxy.insertedTexts == ["\n"])
+                let typing = try #require(descendant("keyboard.typing", in: controller.view))
+                #expect(!typing.isHidden)
+                #expect(try control("keyboard.primaryAction", in: controller).isHidden)
+
+                // A new field starts a sentence, so the first letter is a capital.
+                try control("keyboard.key.h", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.key.i", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.space", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.numbers", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.key.2", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.symbols", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.key.#", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.letters", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.shift", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.key.a", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.key.a", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.typing.return", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.typing.delete", in: controller).sendActions(for: .touchUpInside)
+                #expect(controller.proxy.insertedTexts == ["H", "i", " ", "2", "#", "A", "a", "\n"])
                 #expect(controller.proxy.deleteCount == 1)
+
+                // The banner says how to turn dictation on, and never records.
+                let banner = try control("keyboard.fullAccessBanner", in: controller)
+                #expect(banner.accessibilityLabel == "Allow Full Access to dictate")
+                banner.sendActions(for: .touchUpInside)
+                #expect(banner.accessibilityLabel?.contains("Settings → Apps → VoiceType") == true)
+                #expect(controller.fixture.capture.startCount == 0)
+
+                // With Full Access the dictation keyboard comes back.
+                controller.fullAccess = true
+                controller.textDidChange(nil)
+                #expect(typing.isHidden)
+                #expect(!(try control("keyboard.primaryAction", in: controller).isHidden))
             }
         }
+    }
+
+    @Test func withoutFullAccessNothingIsTypedWithoutAFocusedField() throws {
+        try withCleanStores {
+            let controller = FixtureKeyboardController()
+            controller.fullAccess = false
+            controller.proxy.testDocumentIdentifier = nil
+            try withVisibleController(controller) {
+                try control("keyboard.key.q", in: controller).sendActions(for: .touchUpInside)
+                try control("keyboard.typing.delete", in: controller).sendActions(for: .touchUpInside)
+                #expect(controller.proxy.insertedTexts.isEmpty)
+                #expect(controller.proxy.deleteCount == 0)
+            }
+        }
+    }
+
+    @Test func sentenceStartsAreCapitalized() {
+        #expect(KeyboardTypingView.startsSentence(after: nil))
+        #expect(KeyboardTypingView.startsSentence(after: ""))
+        #expect(KeyboardTypingView.startsSentence(after: "Done. "))
+        #expect(KeyboardTypingView.startsSentence(after: "Line\n"))
+        #expect(!KeyboardTypingView.startsSentence(after: "Done."))
+        #expect(!KeyboardTypingView.startsSentence(after: "one "))
+        #expect(!KeyboardTypingView.startsSentence(after: "on"))
+    }
+
+    @Test func aLongLivePartialKeepsTheStartAlreadyTyped() {
+        let typed = "The start of a long dictation that the service no longer repeats, then the part it still sends"
+        // Whole partials are typed as they are.
+        #expect(KeyboardViewController.liveDraft(partial: "Hello", typed: "Hell") == "Hello")
+        // Only the end arrives: it is joined onto what is typed, revisions included.
+        #expect(KeyboardViewController.liveDraft(partial: "…then the part it still sends, and more", typed: typed)
+                == typed + ", and more")
+        // An end that cannot be lined up leaves the typed text alone.
+        #expect(KeyboardViewController.liveDraft(partial: "…something else entirely", typed: typed) == typed)
     }
 
     @Test func microphoneOffOffersAnUnobstructedSystemAppLink() throws {
@@ -660,7 +722,7 @@ struct KeyboardLifecycleTests {
                 let helper = try #require(descendant("keyboard.helper", in: silent.view) as? UILabel)
                 try recordAndStopClip(silent)
                 try await finishTranscribing(silent)
-                #expect(helper.text == "No speech detected — nothing charged")
+                #expect(helper.text == "No speech detected — audio still charged")
                 #expect(!helper.isHidden)
             }
         }
@@ -703,7 +765,7 @@ struct KeyboardLifecycleTests {
                 controller.fullAccess = false
                 controller.textDidChange(nil)
                 action.sendActions(for: .touchUpInside)
-                #expect(helper.text == "Settings → General → Keyboard → Keyboards → VoiceType → Allow Full Access.")
+                #expect(helper.text == "Settings → Apps → VoiceType → Keyboards → Allow Full Access.")
                 controller.fullAccess = true
                 controller.textDidChange(nil)
                 #expect(helper.isHidden)

@@ -31,7 +31,8 @@ def parse_context(preferred_languages=None, vocabulary=None):
             return []
         try:
             result = json.loads(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
+            # Thousands of nested brackets fit in the length limit and exhaust the parser's stack.
             raise HTTPException(422, f"{label} must be a JSON list.")
         if not isinstance(result, list) or len(result) > limit or any(not isinstance(x, str) for x in result):
             raise HTTPException(422, f"Invalid {label}.")

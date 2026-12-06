@@ -21,4 +21,4 @@ ENV DATABASE_PATH=/data/voicetype.sqlite3
 USER appuser
 
 ENV PORT=8080
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT}"]

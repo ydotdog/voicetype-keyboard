@@ -42,7 +42,7 @@ DISCONNECTED = {"type": "error", "status": 499, "code": "disconnected",
                 "detail": "The app disconnected before the recording ended."}
 SUPERSEDED = {"type": "error", "status": 409, "code": "superseded", "detail": "A newer request is handling this recording."}
 NO_SPEECH = {"type": "error", "status": 422, "code": "no_speech",
-             "detail": "No speech was detected in this recording. Nothing was charged."}
+             "detail": "No speech was detected in this recording. The audio was still processed and charged."}
 
 
 def provider_failure(status):
@@ -619,12 +619,62 @@ def test_request_key_used_before_cannot_start_a_live_session(tmp_path, monkeypat
     assert len(provider.sessions) == 1
 
 
+def test_clip_cancelled_while_it_is_being_saved_is_charged_once(tmp_path, monkeypatch):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    use_provider(monkeypatch, FakeProvider())
+    handler, released = {}, []
+    finish, save, release = main.finish_realtime_relay, main.save_realtime_transcription, main.release_realtime_session
+
+    async def note_handler(session):
+        handler.update(task=asyncio.current_task(), loop=asyncio.get_running_loop())
+        return await finish(session)
+
+    def cancelled_before_commit(session, result, transcript):
+        # The server stops this session while its charge is waiting to commit.
+        cancelling = threading.Event()
+        def cancel_handler():
+            handler["task"].cancel()
+            cancelling.set()
+        handler["loop"].call_soon_threadsafe(cancel_handler)
+        assert cancelling.wait(5)
+        time.sleep(0.1)
+        return save(session, result, transcript)
+
+    def note_release(session, **kwargs):
+        released.append(release(session, **kwargs))
+        return released[-1]
+
+    monkeypatch.setattr(main, "finish_realtime_relay", note_handler)
+    monkeypatch.setattr(main, "save_realtime_transcription", cancelled_before_commit)
+    monkeypatch.setattr(main, "release_realtime_session", note_release)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        try:
+            with connect(client, alice) as ws:
+                begin(ws)
+                send_frames(ws, (LOUD,) * 10)
+                commit(ws, 1.0)
+                wait_until(lambda: released != [])
+        except BaseException:
+            pass  # The cancelled handler ends the test connection abruptly.
+        wait_until(lambda: released != [] and main._realtime_sessions == {})
+        balance = client.get("/v1/me", headers=alice["headers"]).json()["balance"]["balance_usd_micros"]
+        # The clip was saved, so the app's upload of it replays the result for free.
+        replay = transcribe_key(client, alice, "clip-1")
+    saved = claim(main)
+    assert released == [0]
+    assert ledger(main) == ([(-487, f"transcription:{saved['transcription_id']}")], ONE_CLIP)
+    assert balance == 999_513
+    assert replay.status_code == 200 and replay.json()["transcript"] == "Hello world."
+
+
 @pytest.mark.parametrize("end, stopping, error, close_code, charged", [
     (cancel, False, CANCELLED, 1000, True),
     (lambda ws: ws.close(1001), False, DISCONNECTED, 1008, True),
-    # Uvicorn closes each WebSocket with 1012 as it stops: the app uploads, and the audio is not charged.
+    # Uvicorn closes each WebSocket with 1012 as it stops: the app uploads, and the audio sent is still charged.
     (lambda ws: ws.close(1012), True, {"type": "error", "status": 503, "code": "server_restarting",
-                                       "detail": "The server is restarting."}, 1011, False),
+                                       "detail": "The server is restarting."}, 1011, True),
     # The same code from the app while the server keeps running is an ordinary disconnect.
     (lambda ws: ws.close(1012), False, DISCONNECTED, 1008, True),
 ], ids=["cancel", "app-left", "server-restart", "app-sends-1012"])
@@ -712,8 +762,10 @@ def test_upload_takes_over_a_clip_still_recording(tmp_path, monkeypatch):
     assert calls == [main.resolve_model(None)]
     assert (messages[-1], code) == (SUPERSEDED, 1008)
     debits, counts = ledger(main)
-    assert sorted(debits) == sorted([(-487, f"realtime:{ready['session_id']}"),
-                                     (-body["charge"]["cost_usd_micros"], f"transcription:{body['id']}")])
+    # One recording, sent twice: it is paid for once, at the dearer of the two.
+    uploaded = body["charge"]["cost_usd_micros"]
+    assert (-uploaded, f"transcription:{body['id']}") in debits
+    assert -sum(amount for amount, _ in debits) == max(487, uploaded)
     assert counts == ONE_CLIP
 
 
@@ -754,10 +806,13 @@ def test_live_audio_is_paid_when_the_upload_that_took_over_holds_the_balance(tmp
         left = client.get("/v1/me", headers=alice["headers"]).json()["balance"]["balance_usd_micros"]
     assert taken_over.status_code == status, taken_over.text
     assert (messages[-1], code) == (SUPERSEDED, 1008)
-    assert ledger(main) == ([(-487, f"realtime:{ready['session_id']}")], NO_ROWS)
+    debits, counts = ledger(main)
+    assert (-487, f"realtime:{ready['session_id']}") in debits
+    # A provider that fails charges nothing. A silent clip was processed, so it is charged and saved.
+    assert (len(debits), counts) == ((2, ONE_CLIP) if status == 422 else (1, NO_ROWS))
     # The upload's hold was larger than what the live audio left, and the balance read zero, not less.
     assert during_upload == [0]
-    assert left == balance - 487
+    assert left == balance + sum(amount for amount, _ in debits)
 
 
 def test_provider_error_ends_the_session_and_logs_codes_only(tmp_path, monkeypatch, api_logs):
@@ -923,6 +978,22 @@ def test_audio_faster_than_recording_is_refused(tmp_path, monkeypatch):
     assert ledger(main) == ([(-cost, f"realtime:{ready['session_id']}")] if cost else [], NO_ROWS)
 
 
+def test_audio_cut_into_tiny_frames_is_refused(tmp_path, monkeypatch):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    provider = use_provider(monkeypatch, FakeProvider())
+    monkeypatch.setattr(realtime, "INGEST_BURST_SECONDS", 0.5)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        with connect(client, alice) as ws:
+            begin(ws)
+            # A tenth of a second of audio, far inside the byte allowance.
+            send_frames(ws, (LOUD[:16],) * 300)
+            messages, code = read_until_close(ws)
+    assert (messages[-1], code) == (protocol_failure("Audio is arriving faster than it can be recorded."), 1008)
+    assert provider.session.audio_bytes <= 300 * 16
+
+
 def test_clip_missing_live_audio_falls_back_to_upload(tmp_path, monkeypatch):
     main = load_realtime_main(tmp_path, monkeypatch)
     use_provider(monkeypatch, FakeProvider())
@@ -963,7 +1034,7 @@ def test_recording_length_is_limited(tmp_path, monkeypatch):
     ({}, (), 0),
     ({"turns": ("",), "commit_empty": True}, (LOUD,) * 10, 1.0),
 ], ids=["empty-text", "no-audio", "empty-buffer"])
-def test_clip_without_speech_is_free(tmp_path, monkeypatch, fake, frames, seconds):
+def test_clip_without_speech_pays_for_the_audio_sent(tmp_path, monkeypatch, fake, frames, seconds):
     main = load_realtime_main(tmp_path, monkeypatch)
     use_provider(monkeypatch, FakeProvider(**fake))
     with TestClient(main.app) as client:
@@ -972,7 +1043,17 @@ def test_clip_without_speech_is_free(tmp_path, monkeypatch, fake, frames, second
         with connect(client, alice) as ws:
             begin(ws)
             assert record_clip(ws, frames, seconds) == ([NO_SPEECH], 1008)
-    assert ledger(main) == NOTHING_SAVED
+        # The app falls back to uploading the same recording under the same request key.
+        again = upload(client, alice) if frames else None
+        charges, rows = ledger(main)
+    # The provider bills silent audio like any other, so it is charged once: the
+    # upload that follows is told there was no speech instead of paying again.
+    # No audio costs nothing.
+    if frames:
+        assert (again.status_code, [amount for amount, _ in charges]) == (422, [-487])
+        assert charges[0][1].startswith("transcription:") and rows["transcriptions"] == 1
+    else:
+        assert (charges, rows) == ([], NO_ROWS)
 
 
 def test_app_that_never_starts_times_out(tmp_path, monkeypatch):
@@ -1230,13 +1311,13 @@ def test_deleted_account_ends_its_session_without_errors(tmp_path, monkeypatch, 
             send_frames(ws, (LOUD,) * 10)
             wait_until(lambda: provider.session.audio_bytes == 48_000)
             assert client.delete("/v1/account", headers=alice["headers"]).status_code == 200
-            cancel(ws)
             messages, code = read_until_close(ws)
         wait_until(lambda: main._realtime_sessions == {})
-    assert (messages[-1], code) == (CANCELLED, 1000)
+    # Deleting the account stops its recording; the app does not have to.
+    assert (messages[-1], code) == (SUPERSEDED, 1008)
     assert api_logs.named("realtime_release_failed") == []
     [ended] = api_logs.named("realtime_ended")
-    assert (ended.code, ended.cost_usd_micros) == ("cancelled", 0)
+    assert (ended.code, ended.cost_usd_micros) == ("superseded", 0)
     assert ledger(main) == NOTHING_SAVED
 
 
@@ -1252,6 +1333,9 @@ def test_realtime_url(base_url, url):
 @pytest.mark.parametrize("usage, seconds", [
     ({"type": "duration", "seconds": 2.5}, 2.5),
     ({"type": "duration", "seconds": 3}, 3.0),
+    ({"type": "duration", "seconds": 600}, 600.0),
+    ({"type": "duration", "seconds": 600.5}, 0.0),
+    ({"type": "duration", "seconds": 1e300}, 0.0),
     ({"type": "duration", "seconds": 10 ** 400}, 0.0),
     ({"type": "duration", "seconds": float("nan")}, 0.0),
     ({"type": "duration", "seconds": float("inf")}, 0.0),
@@ -1262,6 +1346,51 @@ def test_realtime_url(base_url, url):
 ])
 def test_duration_seconds(usage, seconds):
     assert realtime.duration_seconds(usage) == seconds
+
+
+@pytest.mark.parametrize("reported", [1.7e308, 1e300, 50_000.0])
+def test_provider_reporting_an_impossible_length_is_not_believed(tmp_path, monkeypatch, reported):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    use_provider(monkeypatch, FakeProvider())
+    finish = FakeSession.finish_turn
+
+    async def lying(self, item, words, spoken, seconds):
+        await finish(self, item, words, spoken, reported)
+    monkeypatch.setattr(FakeSession, "finish_turn", lying)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        with connect(client, alice) as ws:
+            begin(ws)
+            messages, code = record_clip(ws)
+        wait_until(lambda: main._realtime_sessions == {})
+    # One second was sent, and that is what is paid for.
+    assert (messages[-1]["type"], messages[-1]["charge"]["cost_usd_micros"], code) == ("done", 487, 1000)
+    assert ledger(main) == ([(-487, f"transcription:{messages[-1]['id']}")], ONE_CLIP)
+
+
+def test_turns_cannot_add_up_to_more_than_one_clip():
+    text = realtime.TranscriptAssembler()
+    for item in ("a", "b", "c"):
+        text.completed(item, "words", 400.0)
+    assert text.usage_seconds == realtime.MAX_AUDIO_SECONDS
+
+
+def test_brackets_nested_past_what_the_parser_can_take_are_refused(tmp_path, monkeypatch):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    use_provider(monkeypatch, FakeProvider())
+    calls = use_upload_provider(monkeypatch, main)
+    deep = "[" * 16000
+    with TestClient(main.app, raise_server_exceptions=False) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        funded = ledger(main)
+        assert upload(client, alice, key="deep-upload", vocabulary=deep).status_code == 422
+        with connect(client, alice, key="deep-live") as ws:
+            start(ws, vocabulary=deep)
+            messages, code = read_until_close(ws)
+        assert messages == [invalid_request("Vocabulary must be a JSON list.")]
+        assert (ledger(main), calls) == (funded, [])
 
 
 def test_session_update():
@@ -1371,3 +1500,128 @@ def test_transcript_assembler_waits_for_every_committed_turn():
 def test_realtime_cost(tmp_path, monkeypatch, model, seconds, minimum, cost):
     main = load_realtime_main(tmp_path, monkeypatch)
     assert main.realtime_cost(model, seconds, minimum=minimum) == cost
+
+
+def test_live_audio_is_charged_after_the_server_stops_without_warning(tmp_path, monkeypatch):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "REALTIME_METER_SAVE_SECONDS", 0.5)
+    provider = use_provider(monkeypatch, FakeProvider())
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        with connect(client, alice) as ws:
+            begin(ws)
+            send_frames(ws, (LOUD,) * 10)
+            wait_until(lambda: provider.session.audio_bytes == 48_000)
+            # What the process had saved when it died: its hold, and what the audio sent so far costs.
+            with main.db() as conn:
+                saved = [tuple(row) for row in conn.execute(
+                    "SELECT id, user_id, amount_usd_micros, kind, created_at, used_usd_micros FROM credit_reservations")]
+            cancel(ws)
+            read_until_close(ws)
+        wait_until(lambda: main._realtime_sessions == {})
+    (hold,) = saved
+    assert 0 < hold[5] <= 487
+    with main.db() as conn:
+        conn.execute("DELETE FROM credit_ledger WHERE kind = 'transcription'")
+        conn.execute("INSERT INTO credit_reservations (id, user_id, amount_usd_micros, kind, created_at, used_usd_micros) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", hold)
+    # The next start charges the interrupted session once and releases its hold.
+    for _ in range(2):
+        with TestClient(main.app):
+            pass
+    assert ledger(main) == ([(-hold[5], f"realtime-hold:{hold[0]}")], NO_ROWS)
+
+
+def test_a_database_fault_while_saving_a_finished_clip_still_charges_it_once(tmp_path, monkeypatch):
+    """Whether the fault came before the charge was written or just after it
+    was committed, the clip is saved once and its upload replays it."""
+    for committed_first in (False, True):
+        (tmp_path / str(committed_first)).mkdir()
+        main = load_realtime_main(tmp_path / str(committed_first), monkeypatch)
+        use_provider(monkeypatch, FakeProvider())
+        save, faults = main.save_realtime_transcription, []
+
+        def faulty(session, result, transcript):
+            if not faults:
+                faults.append(1)
+                if committed_first:
+                    save(session, result, transcript)
+                raise main.realtime_internal_error()
+            return save(session, result, transcript)
+
+        monkeypatch.setattr(main, "save_realtime_transcription", faulty)
+        with TestClient(main.app) as client:
+            alice = auth(client, "alice")
+            fund(client, alice)
+            with connect(client, alice) as ws:
+                begin(ws)
+                messages, code = record_clip(ws)
+            assert (messages[-1]["type"], code) == ("done", 1000)
+            replay = transcribe_key(client, alice, "clip-1")
+        saved = claim(main)
+        assert messages[-1]["id"] == saved["transcription_id"] == replay.json()["id"]
+        assert messages[-1]["charge"]["cost_usd_micros"] == 487
+        assert ledger(main) == ([(-487, f"transcription:{saved['transcription_id']}")], ONE_CLIP)
+
+
+def test_a_database_fault_while_settling_an_unfinished_clip_still_charges_its_audio(tmp_path, monkeypatch):
+    main = load_realtime_main(tmp_path, monkeypatch)
+    provider = use_provider(monkeypatch, FakeProvider())
+    release, faults = main.release_realtime_session, []
+
+    def faulty(session, **kwargs):
+        if not faults:
+            faults.append(1)
+            raise RuntimeError("connection lost")
+        return release(session, **kwargs)
+
+    monkeypatch.setattr(main, "release_realtime_session", faulty)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        with connect(client, alice) as ws:
+            ready = begin(ws)
+            send_frames(ws, (LOUD,) * 10)
+            wait_until(lambda: provider.session.audio_bytes == 48_000)
+            ws.send_text(json.dumps({"type": "cancel"}))
+            read_until_close(ws)
+        wait_until(lambda: main._realtime_sessions == {})
+    cost = main.realtime_cost(LIVE, 1.0, minimum=False)
+    assert faults and ledger(main) == ([(-cost, f"realtime:{ready['session_id']}")], NO_ROWS)
+
+
+@pytest.mark.parametrize("order", ["live-first", "upload-first"])
+def test_a_recording_sent_live_and_then_uploaded_is_paid_for_once(tmp_path, monkeypatch, order):
+    """The keyboard falls back to uploading a recording whose live session
+    ended unfinished, with the same request key. Whichever is charged first,
+    the recording costs the dearer of the two, not their sum."""
+    main = load_realtime_main(tmp_path, monkeypatch)
+    provider = use_provider(monkeypatch, FakeProvider())
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        with connect(client, alice) as ws:
+            ready = begin(ws)
+            send_frames(ws, (LOUD,) * 10)
+            wait_until(lambda: provider.session.audio_bytes == 48_000)
+            use_upload_provider(monkeypatch, main)
+            if order == "upload-first":
+                uploaded = transcribe_key(client, alice, "clip-1")
+                read_until_close(ws)
+            else:
+                cancel(ws)
+                read_until_close(ws)
+        wait_until(lambda: main._realtime_sessions == {})
+        if order == "live-first":
+            uploaded = transcribe_key(client, alice, "clip-1")
+        # A retry replays the result and is not charged again.
+        replay = transcribe_key(client, alice, "clip-1")
+        # The same audio uploaded on its own, for its price.
+        reference = transcribe_key(client, alice, "reference")
+    assert uploaded.status_code == replay.status_code == 200, uploaded.text
+    assert replay.json()["id"] == uploaded.json()["id"]
+    debits, _ = ledger(main)
+    upload_alone = -next(amount for amount, source in debits if source == f"transcription:{reference.json()['id']}")
+    recording = [amount for amount, source in debits if source != f"transcription:{reference.json()['id']}"]
+    assert -sum(recording) == max(487, upload_alone)

@@ -547,7 +547,7 @@ def test_privacy_policy_is_public(tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     assert "text/html" in response.headers["content-type"]
     assert "VoiceType Privacy Policy" in response.text
-    assert "kq@apeonwheels.com" in response.text
+    assert "kyleqi@apeonwheels.com" in response.text
     assert "We do not track you across other apps or websites." in response.text
 
     with TestClient(main.app) as client:
@@ -566,7 +566,7 @@ def test_support_page_is_public(tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     assert "text/html" in response.headers["content-type"]
     assert "VoiceType Support" in response.text
-    assert "kq@apeonwheels.com" in response.text
+    assert "kyleqi@apeonwheels.com" in response.text
     assert "/privacy" in response.text
 
     with TestClient(main.app) as client:
@@ -655,3 +655,70 @@ def test_account_deletion_requires_authentication(tmp_path, monkeypatch):
     with TestClient(main.app) as client:
         response = client.delete("/v1/account")
         assert response.status_code == 401, response.text
+
+
+@pytest.mark.parametrize("status_name, answer", [
+    ("RETRYABLE_VERIFICATION_FAILURE", 503),
+    ("VERIFICATION_FAILURE", 401),
+])
+def test_apple_being_unreachable_is_not_a_bad_purchase(tmp_path, monkeypatch, status_name, answer):
+    main = load_main(tmp_path, monkeypatch)
+    from appstoreserverlibrary.signed_data_verifier import VerificationException, VerificationStatus
+
+    class Verifier:
+        def __init__(self, *args):
+            pass
+
+        def verify_and_decode_signed_transaction(self, jws):
+            raise VerificationException(VerificationStatus[status_name])
+    monkeypatch.setattr(main, "STOREKIT_VERIFICATION_MODE", "strict")
+    monkeypatch.setattr(main, "ALLOW_UNVERIFIED_STOREKIT_JWS", False)
+    monkeypatch.setattr(main, "load_apple_root_certificates", lambda: [b"root"])
+    monkeypatch.setattr(main, "SignedDataVerifier", Verifier)
+    with pytest.raises(HTTPException) as refused:
+        main.verify_storekit_payload("a.e30.c")
+    assert refused.value.status_code == answer
+
+
+def test_starting_again_leaves_existing_accounts_untouched(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        auth(client, "alice")
+    statements = []
+    real = main.execute
+
+    def watching(conn, sql, *args, **kwargs):
+        cursor = real(conn, sql, *args, **kwargs)
+        if sql.startswith("UPDATE users"):
+            statements.append(cursor.rowcount)
+        return cursor
+    monkeypatch.setattr(main, "execute", watching)
+    main.init_db()
+    assert statements == [0]
+
+
+
+def test_a_signed_out_session_cannot_be_used_again(tmp_path, monkeypatch):
+    """A device that could not delete its token, or was reinstalled with the
+    token still in its Keychain, does not get the session back."""
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        first = auth(client, "alice")
+        second = auth(client, "alice")
+        assert client.get("/v1/me", headers=first["headers"]).status_code == 200
+        assert client.post("/v1/auth/sign-out", headers=first["headers"]).json() == {"ok": True}
+        assert client.get("/v1/me", headers=first["headers"]).status_code == 401
+        assert client.post("/v1/auth/sign-out", headers=first["headers"]).status_code == 401
+        # Another device of the same account stays signed in.
+        assert client.get("/v1/me", headers=second["headers"]).status_code == 200
+
+        # A token from before sessions were named ends with any sign-out from one.
+        import jwt, time as clock
+        user_id = client.get("/v1/me", headers=second["headers"]).json()["user"]["id"]
+        old = jwt.encode({"iss": main.JWT_ISSUER, "sub": user_id, "iat": int(clock.time()) - 60,
+                          "exp": int(clock.time()) + 3600}, main.JWT_SECRET, algorithm="HS256")
+        headers = {"Authorization": f"Bearer {old}"}
+        assert client.get("/v1/me", headers=headers).status_code == 200
+        assert client.post("/v1/auth/sign-out", headers=headers).status_code == 200
+        assert client.get("/v1/me", headers=headers).status_code == 401
+        assert client.get("/v1/me", headers=second["headers"]).status_code == 200
