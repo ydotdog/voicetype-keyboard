@@ -5,11 +5,9 @@
 ## 线上环境
 
 - GCP 项目 `voicetype-y-dog-20260604`，`us-central1-a`，虚拟机 `voicetype-api`，静态 IP `34.10.43.168`，只开放 80/443。本机 gcloud 配置名 `voicetype-kq`。
-- 虚拟机上用 Docker Compose 运行 `backend`、`postgres`、`caddy` 三个服务：`/opt/voicetype/app/deploy/gcp-vm/docker-compose.yml`。目录约定和恢复演练见 [deploy/gcp-vm/README.md](../deploy/gcp-vm/README.md)。
+- 虚拟机上用 Docker Compose 运行 `backend`、`postgres`、`caddy` 三个服务：`/opt/voicetype/app/deploy/gcp-vm/docker-compose.yml`。目录约定、磁盘快照和恢复演练见 [deploy/gcp-vm/README.md](../deploy/gcp-vm/README.md)。
 - API 域名 `voicetype.y.dog`（Cloudflare 只做 DNS，不代理）。公司页面与模型后台在 `apeonwheels.com/voicetype/`，发布方法见 [website/README.md](../website/README.md)。
 - 环境变量在 `/opt/voicetype/env/backend.env`，全部可用项和默认值见 `backend/.env.example`。
-- 磁盘每日快照 `voicetype-daily-snapshot`，保留 14 天。
-- 后端只能运行一个进程：Live 会话、限流、后台登录都在进程内存里。
 
 ## 部署后端
 
