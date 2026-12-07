@@ -59,14 +59,11 @@ struct DashboardView: View {
                 close: onboarding.finish
             )
         }
-        // Before the first frame, so someone who left the guide half way
-        // comes back to it rather than to a flash of the tabs.
         .onAppear {
             guard account.isSignedIn else { return }
             syncOnboarding()
             onboarding.sessionBegan(userID: account.userID, justSignedIn: false)
         }
-        // The tabs show the toast themselves, inside each tab's safe area.
         .toast(showsTabs ? nil : toastMessage, bottomPadding: 26)
         .task {
             await initialLoad()
@@ -98,9 +95,6 @@ struct DashboardView: View {
 
     private func handleUserIDLoaded(from oldUserID: String, to newUserID: String) {
         guard oldUserID.isEmpty, !newUserID.isEmpty, account.isSignedIn else { return }
-        // After a reinstall, Keychain keeps the token while UserDefaults
-        // starts empty; start onboarding and adopt clips once `/v1/me`
-        // loads the account ID.
         syncOnboarding()
         onboarding.sessionBegan(userID: newUserID, justSignedIn: false)
         recorder.reconcileFailedTranscription(account: account)
@@ -111,10 +105,7 @@ struct DashboardView: View {
     private func handleScenePhase(_ phase: ScenePhase) {
         guard phase == .active else { return }
         recorder.refreshMicrophoneAccess()
-        // Coming back from Settings: the keyboard may be on now.
         syncOnboarding()
-        // Surface clips and transcripts saved by the keyboard right away,
-        // without waiting on network refreshes.
         recorder.reconcileFailedTranscription(account: account)
         recorder.refreshLatest()
         refreshHistory()
@@ -183,8 +174,6 @@ struct DashboardView: View {
                 recorder.refreshLatest()
                 refreshHistory()
             }
-            // Inside the tab, so the toast clears the tab bar wherever the
-            // system puts it: along the bottom, or along a side on iPhone Duo.
             .toast(toastMessage, bottomPadding: 16)
         }
     }
@@ -233,8 +222,6 @@ struct DashboardView: View {
     private func handleKeyboardSetupRequest() {
         guard appState.keyboardSetupRequestID != nil else { return }
         account.errorMessage = nil
-        // Signed out, the sign-in screen comes first and the guide follows it.
-        // In the middle of the guide, the guide is already the answer.
         guard account.isSignedIn, onboarding.presentation == nil else { return }
         syncOnboarding()
         onboarding.showChecklist()
@@ -285,7 +272,6 @@ enum VoiceTypeTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// System navigation owns safe areas, accessibility and Liquid Glass appearance.
 struct VoiceTypeTabs<Content: View>: View {
     @Binding var selection: VoiceTypeTab
     @ViewBuilder var content: (VoiceTypeTab) -> Content
@@ -309,7 +295,6 @@ struct VoiceTypeTabs<Content: View>: View {
 
 struct SignInScreen: View {
     @EnvironmentObject private var account: AccountStore
-    /// Draws the hero at this one moment. For still pictures.
     var heroTime: Double?
 
     var body: some View {
@@ -377,9 +362,6 @@ struct SignInScreen: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 24)
-                // At least as tall as the window, so the gaps above share the
-                // spare height: a tall window keeps them at full size, and the
-                // closed iPhone Duo tightens them before the page has to scroll.
                 .frame(maxWidth: 520, minHeight: proxy.size.height, alignment: .top)
                 .frame(maxWidth: .infinity)
             }
@@ -448,8 +430,6 @@ struct SignInScreen: View {
     }
 }
 
-/// A vertical gap that takes its preferred height when there is room and gives
-/// height back, down to its minimum, before the page has to scroll.
 private struct AppleSignInControl: UIViewRepresentable {
     let style: ASAuthorizationAppleIDButton.Style
     let onRequest: () -> Void
@@ -545,14 +525,10 @@ struct HomeScreen: View {
     }
 }
 
-/// The primary control precedes every changing status/error view.
 struct HomeContent: View {
     let microphone: MicrophoneAccess
-    /// The microphone is allowed but VoiceType is not among the keyboards,
-    /// so "ready" would be untrue.
     var needsKeyboardSetup = false
     let errorMessage: String?
-    /// The account whose transcription mode and model Home shows and changes.
     var transcriptionUserID: String?
     let allowMicrophone: () -> Void
     let openSetup: () -> Void
@@ -562,8 +538,6 @@ struct HomeContent: View {
             VoiceTypeLogo()
                 .frame(height: 44, alignment: .leading)
 
-            // What the keyboard needs leads; the settings and notes follow
-            // below it, or beside it once the window is wide enough.
             PageColumns {
                 HomeHero(state: heroState, action: primaryAction)
             } secondary: {
@@ -600,9 +574,6 @@ struct HomeContent: View {
     }
 }
 
-/// The card Home leads with: whether the keyboard can type for you, and the
-/// one thing to do when it can't. It keeps the stage's colours in light and
-/// dark appearance.
 struct HomeHero: View {
     enum State {
         case ready
@@ -762,7 +733,6 @@ struct HistoryContent: View {
     let failedTranscriptions: [FailedTranscriptionSnapshot]
     let retryingTranscriptionID: UUID?
     let retryErrorMessage: String?
-    /// Text heard so far in the recording being retried.
     var retryPartialTranscript = ""
     let isSignedIn: Bool
     let copy: (TranscriptSnapshot) -> Void
@@ -946,8 +916,6 @@ private struct FailedTranscriptionHistoryRow: View {
     }
 }
 
-/// The newest words of a transcript still in progress. Saved corrections are
-/// applied only to the final text, so a word may change when it finishes.
 private struct PartialTranscriptPreview: View {
     let text: String
     let lineLimit: Int
@@ -977,14 +945,11 @@ private struct HistoryRow: View {
     @State private var fullHeight: CGFloat = 0
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    // Measured, not guessed from character counts: CJK and Latin text wrap
-    // at very different lengths.
     private var isTruncated: Bool { fullHeight > previewHeight + 1 }
 
     var body: some View {
         Group {
             if isExpanded {
-                // Full text gets the whole card width; the actions move below it.
                 VStack(alignment: .leading, spacing: 8) {
                     transcriptText
                         .fixedSize(horizontal: false, vertical: true)
@@ -996,8 +961,6 @@ private struct HistoryRow: View {
                     }
                 }
             } else if horizontalSizeClass == .compact {
-                // On a phone the actions beside the text would leave it a
-                // dozen characters a line. The text takes the width instead.
                 VStack(alignment: .leading, spacing: 6) {
                     preview
                     if isTruncated {
@@ -1025,8 +988,6 @@ private struct HistoryRow: View {
         .padding(.vertical, 14)
     }
 
-    /// The first lines of the text, measured against all of it to tell
-    /// whether there is more to show.
     private var preview: some View {
         transcriptText
             .lineLimit(HistoryDisplay.previewLineLimit)
@@ -1103,8 +1064,6 @@ struct CreditScreen: View {
     @ObservedObject var account: AccountStore
 
     var body: some View {
-        // The balance leads; the packs follow below it, or beside it once the
-        // window is wide enough.
         PageColumns(spacing: 18) {
             BalanceBlock(balanceText: account.balanceText)
 
@@ -1145,8 +1104,6 @@ struct CreditScreen: View {
     }
 }
 
-/// The packs and the button that buys the picked one. Tapping a pack only
-/// selects it.
 struct CreditPackPicker: View {
     @ObservedObject var store: StoreKitService
     @ObservedObject var account: AccountStore
@@ -1291,7 +1248,6 @@ private struct CreditPackCard: View {
 }
 
 struct SettingsScreen: View {
-    /// Support goes straight to the owner's inbox, with the versions a reply needs.
     static let supportEmailURL: URL = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
@@ -1398,8 +1354,6 @@ private struct AccountSummaryCard: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            // Deep green in both appearances, so the white and amber bars
-            // of the mark stay readable on it.
             Circle()
                 .fill(AppTheme.primaryControl)
                 .frame(width: 48, height: 48)
@@ -1532,7 +1486,6 @@ private struct ToastView: View {
 }
 
 extension View {
-    /// Shows a transient message along the bottom of this view's safe area.
     func toast(_ message: String?, bottomPadding: CGFloat) -> some View {
         overlay(alignment: .bottom) {
             if let message {

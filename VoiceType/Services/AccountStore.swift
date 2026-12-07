@@ -9,9 +9,6 @@ final class AccountStore: ObservableObject {
     private let emailKey = "accountEmail"
     private let userIDKey = "accountUserID"
     private let retainedTranscriptsKey = "accountRetainedTranscripts"
-    /// Set from sign-out until a new session is stored. While it is set, a
-    /// token found in the Keychain is one that could not be deleted, not a
-    /// session.
     private let signedOutKey = "accountSignedOut"
     private let discardPendingRecordingKey = "accountDiscardPendingRecording"
     private let backend: any AccountBackend
@@ -27,8 +24,6 @@ final class AccountStore: ObservableObject {
     @Published private(set) var email: String
     @Published private(set) var balanceText: String
     @Published private(set) var balanceUSDMicros: Int
-    /// False until the server has reported this session's balance, so a
-    /// balance of zero is not mistaken for "out of credit" while it loads.
     @Published private(set) var hasLoadedBalance = false
     @Published var errorMessage: String?
     @Published var isLoading = false
@@ -49,12 +44,10 @@ final class AccountStore: ObservableObject {
         balanceRefreshTask?.cancel()
     }
 
-    /// Stores the session token. Tests replace it to make the Keychain refuse.
     var saveToken: (String) -> Bool = { token in
         KeychainStore.save(token, service: "com.kyleqi.voicetype.account", account: "userToken")
     }
 
-    /// Removes the session token; false when the Keychain refused.
     var deleteToken: () -> Bool = {
         KeychainStore.delete(service: "com.kyleqi.voicetype.account", account: "userToken")
     }
@@ -63,7 +56,6 @@ final class AccountStore: ObservableObject {
         self.backend = backend
         var storedToken = KeychainStore.read(service: keychainService, account: tokenAccount) ?? ""
         if !storedToken.isEmpty, UserDefaults.standard.bool(forKey: signedOutKey) {
-            // Left behind by a sign-out the Keychain refused. Try once more.
             KeychainStore.delete(service: keychainService, account: tokenAccount)
             storedToken = ""
         }
@@ -96,8 +88,6 @@ final class AccountStore: ObservableObject {
         shareSessionWithKeyboard()
     }
 
-    /// The keyboard records and transcribes by itself, so it needs the
-    /// session and dictation settings.
     private func shareSessionWithKeyboard() {
         guard isSignedIn, !isPreviewMode, !userID.isEmpty else {
             KeyboardCredentialStore.withdraw()
@@ -159,9 +149,6 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    /// Mutation responses can arrive out of ledger order. Invalidate older
-    /// profile reads and fetch the balance after the committed mutation instead
-    /// of displaying a possibly older purchase/transcription response balance.
     func scheduleBalanceRefresh() {
         balanceRevision &+= 1
         profileRequestRevision &+= 1
@@ -172,8 +159,6 @@ final class AccountStore: ObservableObject {
     }
 
     #if DEBUG
-    /// What a request for test credit came to, so the button in Settings can
-    /// say why nothing changed.
     enum DeveloperCreditOutcome: Equatable {
         case granted
         case notSignedIn
@@ -194,8 +179,6 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    /// The key that lets a debug build ask the backend for test credit, when
-    /// the build was given one.
     static var developerCreditKey: String? {
         guard
             let key = Bundle.main.object(forInfoDictionaryKey: "VoiceTypeDevCreditKey") as? String,
@@ -233,11 +216,6 @@ final class AccountStore: ObservableObject {
     #endif
 
     func apply(auth: AuthResponse) {
-        // The session is published only once the device has stored it. A sign-in
-        // that works until the app restarts, and then comes back with no token or
-        // with an older token under the new account's ID, is worse than a
-        // sign-in that fails and says so. The older session is removed too, so
-        // nothing half replaced is left behind.
         if userID != auth.user.id {
             retainTranscriptsForAuthenticationExpiry()
             KeyboardCredentialStore.withdraw()
@@ -281,8 +259,6 @@ final class AccountStore: ObservableObject {
         if let userEmail = user.email {
             UserDefaults.standard.set(userEmail, forKey: emailKey)
         }
-        // Also removes a result the keyboard wrote for an account that has
-        // since left this device and could not take back.
         SharedTranscriptStore.use(owner: user.id)
         shareSessionWithKeyboard()
     }
@@ -295,12 +271,8 @@ final class AccountStore: ObservableObject {
         SharedAccountStore.balanceText = balanceText
     }
 
-    /// `settlingPurchases` delivers purchases still on their way to this
-    /// account and returns why deleting must wait, if one could not be: once
-    /// the account is gone, it could never be credited.
     func deleteAccount(settlingPurchases: () async -> String? = { nil }) async {
         guard !isLoading else { return }
-        // Preview/local sessions have no server account; just clear local state.
         guard isSignedIn, !isPreviewMode else {
             DictationPreferencesStore.clear(userID: userID)
             signOut()
@@ -329,9 +301,6 @@ final class AccountStore: ObservableObject {
     }
 
     func signOut(preservePendingRecording: Bool = false) {
-        // The service ends the session too; the device not managing to forget
-        // the token then cannot bring the session back. An expired session
-        // has nothing left to end.
         if !token.isEmpty, !preservePendingRecording, !isPreviewMode {
             let backend = backend, ended = token
             Task { await backend.signOut(token: ended) }
@@ -356,22 +325,17 @@ final class AccountStore: ObservableObject {
         balanceText = "0 credits"
         balanceUSDMicros = 0
         hasLoadedBalance = false
-        // Before the shared history is cleared: see apply(auth:).
         shareSessionWithKeyboard()
         SharedAccountStore.balanceText = ""
         SharedTranscriptStore.clear()
         SharedTranscriptStore.use(owner: nil)
         TranscriptPasteboard.clearCopiedTranscript()
-        // The Keychain may refuse to delete. The mark keeps the token from
-        // being taken for a session at the next start.
         UserDefaults.standard.set(true, forKey: signedOutKey)
         _ = deleteToken()
         UserDefaults.standard.removeObject(forKey: userIDKey)
         UserDefaults.standard.removeObject(forKey: emailKey)
     }
 
-    // Keep expired-session history outside the shared keyboard container. It is
-    // hidden while signed out and restored only after the same owner signs in.
     private struct RetainedTranscripts: Codable {
         let userID: String
         let latest: TranscriptSnapshot

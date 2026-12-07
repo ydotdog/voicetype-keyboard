@@ -50,8 +50,6 @@ class ProviderSettings:
 
 active_provider: ContextVar[Optional[ProviderSettings]] = ContextVar("active_provider", default=None)
 
-# Models that take a list of expected languages and literal keyword hints. For
-# these, languages[] replaces language and the provider rejects both together.
 MULTILINGUAL_MODELS = frozenset({"gpt-transcribe"})
 
 
@@ -61,7 +59,6 @@ def transcription_form(model: str, *, language: Optional[str] = None, prompt: Op
     """Form fields for /v1/audio/transcriptions limited to options the model accepts."""
     data: dict = {"model": model, "response_format": "verbose_json" if model == "whisper-1" else "json"}
     if stream:
-        # Server-sent transcript.text.delta events, then transcript.text.done.
         data["stream"] = "true"
     if model == "gpt-4o-transcribe-diarize":
         data["chunking_strategy"] = "auto"
@@ -92,7 +89,6 @@ class ProviderConfigStore:
             data = json.loads(self.cipher.decrypt(self.path.read_bytes()))
             return [ProviderSettings(**row) for row in data["versions"]]
         except (InvalidToken, ValueError, KeyError, TypeError):
-            # Never fall back silently to an old environment key on corruption.
             raise RuntimeError("Provider configuration could not be read.") from None
 
     def current(self) -> ProviderSettings:
@@ -166,13 +162,9 @@ class ConfigInput(BaseModel):
 
 def install_admin(app, store: ProviderConfigStore, models: dict, logger) -> None:
     base_path = os.getenv("ADMIN_BASE_PATH", "/admin")
-    # A canonical path is required for route matching, cookies, and HTML URLs.
-    # Reject URLs, root mounts, escapes, dot segments, and trailing/double slashes.
     if (len(base_path) > 200
             or re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", base_path) is None):
         raise ValueError("ADMIN_BASE_PATH must be a canonical absolute path such as /admin or /voicetype/admin.")
-    # Public application routes are registered after this installer in main.py.
-    # Keep their namespaces separate even when a deployment changes the prefix.
     if base_path.split("/")[1] in {"v1", "health", "privacy", "privacy-policy", "support", "help", "docs", "redoc"}:
         raise ValueError("ADMIN_BASE_PATH overlaps a reserved application path.")
     admin_paths = [base_path + suffix for suffix in ("", "/assets/admin.js", "/assets/admin.css", "/api/login", "/api/logout", "/api/state", "/api/test", "/api/config")]
@@ -299,7 +291,6 @@ def install_admin(app, store: ProviderConfigStore, models: dict, logger) -> None
     @app.post(base_path + "/api/login", include_in_schema=False)
     def login(body: LoginInput, request: Request):
         same_origin(request)
-        # Global bound is intentional: never trust a spoofable forwarding header.
         rate_limit("login", 12, 900)
         password = body.password.get_secret_value()
         if len(password) > 256 or not password_matches(password, encoded_password):
@@ -336,7 +327,6 @@ def install_admin(app, store: ProviderConfigStore, models: dict, logger) -> None
         same_origin(request); session = authenticate(request)
         rate_limit("test", 6, 60)
         value = candidate(body)
-        # This contains only bundled synthetic speech, never customer recordings.
         clip = (Path(__file__).parent / "admin/test-phrase.wav").read_bytes()
         data = transcription_form(value.model, language="en")
         started = time.monotonic()

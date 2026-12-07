@@ -31,11 +31,9 @@ struct RecordingCancellationRecoveryTests {
             balance: BalancePayload(balanceUSDMicros: 99, balanceCreditUnits: 99, formatted: "99 credits"))
     }
 
-    /// What the backend returns for a silent clip.
     private let noSpeech = BackendClientError.httpError(
         status: 422, message: "No speech was detected in this recording. The audio was still processed and charged.",
         context: .general, code: "no_speech")
-    /// The same response from a backend that predates `code`.
     private let uncodedSilence = BackendClientError.httpError(
         status: 422, message: "No speech was detected in this recording. The audio was still processed and charged.", context: .general)
 
@@ -74,7 +72,6 @@ struct RecordingCancellationRecoveryTests {
         let account = AccountStore(backend: CaptureAccountBackend())
         defer { account.signOut() }
         account.apply(auth: auth(ownerID))
-        // What the keyboard typed last. A retried clip must not take its place.
         let baseline = TranscriptSnapshot(id: "baseline", text: "Latest dictated text", createdAt: Date(timeIntervalSince1970: 1_700_000_000), chargeText: nil)
         SharedTranscriptStore.latest = baseline
         let controller = fixture.controller()
@@ -83,7 +80,6 @@ struct RecordingCancellationRecoveryTests {
         let retry = Task { await controller.retryFailedTranscription(id: ids[0], account: account) }
         try await waitUntil { fixture.pendingTranscriptions.contains { $0.id == ids[0] } }
         #expect(controller.retryingTranscriptionID == ids[0])
-        // A second tap while the first is in flight sends nothing more.
         await controller.retryFailedTranscription(id: ids[0], account: account)
         #expect(fixture.transcriptionCalls == [ids[0]])
 
@@ -140,7 +136,6 @@ struct RecordingCancellationRecoveryTests {
         #expect(controller.failedTranscriptions.map(\.id) == [id])
         #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings[id] != nil)
 
-        // The service finished that clip; the same key returns it without a second charge.
         let retry = Task { await controller.retryFailedTranscription(id: id, account: account) }
         try await waitUntil { fixture.transcriptionCalls.count == 2 }
         #expect(fixture.transcriptionCalls == [id, id])
@@ -226,7 +221,6 @@ struct RecordingCancellationRecoveryTests {
         account.signOut(preservePendingRecording: true)
         controller.cancel(discardFailed: false)
         #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings.count == 1)
-        // The app is opened again and someone else signs in.
         let reopened = fixture.controller()
         account.apply(auth: auth("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"))
         reopened.reconcileFailedTranscription(account: account)
@@ -255,7 +249,6 @@ struct RecordingCancellationRecoveryTests {
         #expect(!account.isSignedIn)
         #expect(!account.shouldDiscardPendingRecording)
         #expect(account.errorMessage == "Your session expired. Sign in again.")
-        // Reconciling the expired sign-out keeps the audio on disk for the owner.
         controller.reconcileFailedTranscription(account: account)
         #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings[id] != nil)
     }
@@ -277,7 +270,6 @@ struct RecordingCancellationRecoveryTests {
         await retry.value
         #expect(controller.retryErrorMessage != nil)
 
-        // Switching to another account clears the previous account's retry error.
         account.apply(auth: auth("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"))
         controller.reconcileFailedTranscription(account: account)
         #expect(controller.retryErrorMessage == nil)
@@ -316,7 +308,6 @@ private final class CaptureFixture {
                 return try await withCheckedThrowingContinuation { pendingTranscriptions.append((id, $0)) }
             }
         )
-        // Clips a keyboard on this simulator left behind are not part of these tests.
         controller.keyboardClipInbox = nil
         return controller
     }
@@ -333,7 +324,6 @@ private final class CaptureFixture {
         }
     }
 
-    /// Reports the text heard so far, as a streaming response does.
     func hear(_ text: String, in id: UUID) {
         partialHandlers[id]?(text)
     }

@@ -11,7 +11,6 @@ async function api(path, body) {
   let result;
   try { result = await fetch(apiBase+path, {method:body===undefined?"GET":"POST", headers:body===undefined?{}:{"Content-Type":"application/json"}, body:body===undefined?undefined:JSON.stringify(body), credentials:"same-origin", cache:"no-store"}); }
   catch { throw new Error("无法连接服务器，请检查网络后重试。"); }
-  // A proxy error page is HTML, not JSON; keep the owner-facing message readable.
   const data = await result.json().catch(() => ({}));
   if(!result.ok) {
     if(result.status===401) showLogin();

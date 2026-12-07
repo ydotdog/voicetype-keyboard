@@ -176,7 +176,6 @@ struct PendingRecordingOwnershipTests {
             context: .empty, state: .failed, updatedAt: Date()
         ))
 
-        // Simulate reinstall: Keychain token exists, UserDefaults userID is empty.
         let account = AccountStore()
         defer { account.signOut() }
         account.apply(auth: auth(userID: ownerID))
@@ -189,12 +188,10 @@ struct PendingRecordingOwnershipTests {
         recorder.keyboardClipInbox = inbox
         recorder.reconcileFailedTranscription(account: reinstalled)
 
-        // Nothing should be deleted while userID is still unknown.
         #expect(!recorder.hasFailedTranscription)
         #expect(FileManager.default.fileExists(atPath: try savedAudio(in: saved.directory).path))
         #expect(inbox.clip(clipID) != nil)
 
-        // Once the profile loads, both the saved recording and keyboard clip appear.
         reinstalled.apply(auth: auth(userID: ownerID))
         recorder.reconcileFailedTranscription(account: reinstalled)
         #expect(recorder.failedTranscriptions.count == 2)

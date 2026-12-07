@@ -8,12 +8,9 @@ enum BackendRequestContext {
 enum BackendClientError: LocalizedError {
     case missingBackendURL
     case invalidResponse
-    /// `code` is the backend's machine-readable reason, when it sends one.
     case httpError(status: Int, message: String, context: BackendRequestContext, code: String? = nil)
     case missingFile
 
-    /// The clip was silent. Retrying cannot help and would pay the provider
-    /// again, so the app discards the clip instead of saving it for retry.
     var isNoSpeech: Bool {
         if case let .httpError(_, _, _, code) = self { return code == "no_speech" }
         return false
@@ -102,8 +99,6 @@ enum BackendClient {
         let _: DeleteAccountResponse = try decode(data: data, response: response)
     }
 
-    /// Ends the session on the service, so the token is useless even where
-    /// this device could not remove it.
     static func signOut(token: String) async throws {
         guard let baseURL else { throw BackendClientError.missingBackendURL }
         var request = URLRequest(url: baseURL.appending(path: "v1/auth/sign-out"))
@@ -149,9 +144,6 @@ enum BackendClient {
     }
     #endif
 
-    /// `patience` is how long to keep asking while the service finishes an
-    /// earlier attempt with the same `requestID`, such as the keyboard's own
-    /// upload of the recording. It then returns that attempt's transcript.
     static func transcribe(
         fileURL: URL, duration: TimeInterval, token: String, requestID: UUID = UUID(),
         context: DictationContext = .empty, patience: TimeInterval = 0, session: URLSession = .shared
@@ -174,13 +166,6 @@ enum BackendClient {
         return try decode(data: data, response: response)
     }
 
-    /// Calls `onPartial` with the text heard so far while the service is still
-    /// transcribing. Partial text is raw provider output; only the returned
-    /// response is normalized, charged and saved.
-    ///
-    /// A connection lost mid-stream throws like any failed upload. The service
-    /// still finishes and charges once, and a retry with the same `requestID`
-    /// returns that saved transcript.
     static func transcribeStreaming(
         fileURL: URL, duration: TimeInterval, token: String, requestID: UUID = UUID(),
         context: DictationContext = .empty, catalog: TranscriptionModelCatalog? = nil,
@@ -210,15 +195,11 @@ enum BackendClient {
         let (bytes, response) = try await session.bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse else { throw BackendClientError.invalidResponse }
         if httpResponse.statusCode == 404 || httpResponse.statusCode == 405 {
-            // Something in front of the service turned the streaming request
-            // away before transcription, so the same key is still unused.
             bytes.task.cancel()
             return try await upload(fileURL: fileURL, duration: duration, token: token,
                                     requestID: requestID, context: context, session: session)
         }
         guard (200..<300).contains(httpResponse.statusCode), httpResponse.mimeType == "text/event-stream" else {
-            // Errors raised before the first event, and a service that
-            // predates streaming and answers with JSON.
             var data = Data()
             for try await byte in bytes { data.append(byte) }
             if let pending = earlierAttemptPending(data: data, response: httpResponse) { throw pending }
@@ -235,8 +216,6 @@ enum BackendClient {
                 guard let delta = try? JSONDecoder().decode(TranscriptDelta.self, from: data).delta,
                       !delta.isEmpty else { continue }
                 partial += delta
-                // A silent clip can stream blank text. The final transcript is
-                // trimmed, so the preview starts at the first word too.
                 let heard = partial.drop(while: \.isWhitespace)
                 guard !heard.isEmpty else { continue }
                 await onPartial(String(heard))
@@ -252,7 +231,6 @@ enum BackendClient {
                     code: backendErrorCode(from: data)
                 )
             default:
-                // Events a newer service adds.
                 continue
             }
         }
@@ -300,21 +278,16 @@ enum BackendClient {
         return (request, body)
     }
 
-    /// Opens a live transcription session for one recording. `requestID` is
-    /// the key its upload uses if the session can't finish.
     static func liveTranscriptionRequest(token: String, requestID: UUID) throws -> URLRequest {
         guard let baseURL, var components = URLComponents(url: baseURL.appending(path: "v1/realtime/transcriptions"),
                                                           resolvingAgainstBaseURL: false) else {
             throw BackendClientError.missingBackendURL
         }
-        // baseURL only allows plain http for a server on this Mac.
         components.scheme = components.scheme == "http" ? "ws" : "wss"
         guard let url = components.url else { throw BackendClientError.missingBackendURL }
         var request = URLRequest(url: url)
         request.setValue(requestID.uuidString, forHTTPHeaderField: "Idempotency-Key")
         request.setValue(LiveTranscriptionProtocol.name, forHTTPHeaderField: "Sec-WebSocket-Protocol")
-        // Live audio is about 3 MB a minute; Low Data Mode uploads the
-        // recording instead.
         request.allowsConstrainedNetworkAccess = false
         applyUserAuth(token, to: &request)
         return request
@@ -324,17 +297,12 @@ enum BackendClient {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
 
-    /// The service answers 409 with Retry-After while an earlier attempt with
-    /// the same request key is still being transcribed, and 503 with
-    /// Retry-After when it is too busy to start this one just now.
     private struct EarlierAttemptPending: Error {
         let retryAfter: TimeInterval
         let error: BackendClientError
         var isBusy: Bool { if case .httpError(503, _, _, _) = error { true } else { false } }
     }
 
-    /// How long an upload keeps asking a service that is only busy. Nothing
-    /// was started, so asking again is free.
     static let busyPatience: TimeInterval = 12
 
     private static func earlierAttemptPending(data: Data, response: URLResponse) -> EarlierAttemptPending? {
@@ -346,8 +314,6 @@ enum BackendClient {
             status: httpResponse.statusCode, message: backendMessage(from: data), context: .general, code: backendErrorCode(from: data)))
     }
 
-    /// Asks again after 1, 2, 4 then every 5 seconds, within the service's
-    /// Retry-After, until `patience` runs out.
     private static func waitingForEarlierAttempt<T>(
         _ patience: TimeInterval, _ attempt: () async throws -> T
     ) async throws -> T {
@@ -394,36 +360,24 @@ enum BackendClient {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    /// The backend always explains errors in a JSON `detail`. Any other body
-    /// comes from a proxy or CDN, often an HTML page, and is never shown.
     static func backendMessage(from data: Data) -> String {
         (try? JSONDecoder().decode(BackendErrorPayload.self, from: data))?.detailText ?? ""
     }
 
-    /// Some errors also carry a `code` the app acts on, such as `no_speech`.
-    /// Older backends send none, and the app then keeps the clip for retry.
     static func backendErrorCode(from data: Data) -> String? {
         (try? JSONDecoder().decode(BackendErrorCode.self, from: data))?.code
     }
 }
 
 extension TranscriptionModelCatalog {
-    /// Whether the service sends partial text for this model. `nil` means the
-    /// service default. An unlisted model streams if the service supports it.
     func streamsPartialText(for model: String?) -> Bool {
         let id = model.flatMap { $0.isEmpty ? nil : $0 } ?? defaultModel
         return models.first { $0.id == id }?.streaming ?? true
     }
 }
 
-/// Splits a `text/event-stream` body into events, fed one byte at a time.
-/// Lines end in CR, LF or CRLF, even when CR and LF arrive apart; a line that
-/// starts with `:` is a comment; several `data` lines join with newlines; a
-/// blank line ends the event. An event cut off by the end of the stream is
-/// never returned.
 struct ServerSentEventParser {
     struct Event: Equatable {
-        /// `message` when the event names none.
         let name: String
         let data: String
     }
@@ -433,7 +387,6 @@ struct ServerSentEventParser {
     private var name = ""
     private var data = ""
 
-    /// Returns the event this byte completes, if any.
     mutating func push(_ byte: UInt8) -> Event? {
         if lineEndedWithCR {
             lineEndedWithCR = false
@@ -459,7 +412,6 @@ struct ServerSentEventParser {
         defer { line.removeAll(keepingCapacity: true) }
         guard !line.isEmpty else { return dispatch() }
         guard line.first != UInt8(ascii: ":") else { return nil }
-        // Split on the byte, so a combining mark after the colon stays in the value.
         let colon = line.firstIndex(of: UInt8(ascii: ":"))
         let field = line[..<(colon ?? line.endIndex)]
         var value = colon.map { line[($0 + 1)...] } ?? []
@@ -469,7 +421,6 @@ struct ServerSentEventParser {
         } else if field.elementsEqual("data".utf8) {
             data += String(decoding: value, as: UTF8.self) + "\n"
         }
-        // `id`, `retry` and unknown fields don't apply to a one-shot request.
         return nil
     }
 
@@ -487,12 +438,10 @@ private struct TranscriptDelta: Decodable {
     let delta: String
 }
 
-/// The HTTP status the service would have sent, had the stream not started.
 private struct StreamFailureStatus: Decodable {
     let status: Int?
 }
 
-/// Decoded apart from `detail`, so an unexpected `code` never hides the message.
 private struct BackendErrorCode: Decodable {
     let code: String?
 }

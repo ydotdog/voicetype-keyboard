@@ -3,16 +3,12 @@ import Foundation
 import Testing
 @testable import VoiceType
 
-// Live sessions run against a fake socket: nothing reaches the network,
-// the microphone or the service.
 @Suite(.serialized)
 @MainActor
 struct LiveTranscriptionTests {
     private let ownerID = "dddddddd-1111-4444-8888-dddddddddddd"
     private static let cancelMessage = #"{"type":"cancel"}"#
     private static let noSpeechDetail = "No speech was detected in this recording. The audio was still processed and charged."
-
-    // MARK: Messages
 
     @Test func startMessageWithoutHintsNamesOnlyTheFormatAndModel() throws {
         let start = try Self.object(LiveTranscriptionSession.startMessage(model: "gpt-live-transcribe", context: .empty))
@@ -54,8 +50,6 @@ struct LiveTranscriptionTests {
         #expect(!request.allowsConstrainedNetworkAccess)
     }
 
-    // MARK: Session
-
     @Test func sendsTheStartMessageThenAudioInOrderThenTheCommit() async throws {
         let transport = FakeLiveTransport()
         let session = makeSession(transport)
@@ -64,7 +58,6 @@ struct LiveTranscriptionTests {
         session.audio.append(Data())
         session.audio.append(Data(repeating: 2, count: 2_400))
         session.commit(audioSeconds: 0.15)
-        // Audio after the commit belongs to no recording.
         session.audio.append(Data(repeating: 3, count: 4_800))
         try await eventually { session.isCommitted }
 
@@ -176,7 +169,6 @@ struct LiveTranscriptionTests {
         first.end()
         #expect(Self.summary(first.outcome) == "cancelled")
         try await eventually { recording.isClosed }
-        // Ended before its start message went out: only the cancel follows.
         #expect(recording.sentTexts == [Self.cancelMessage])
 
         let committed = FakeLiveTransport()
@@ -205,7 +197,6 @@ struct LiveTranscriptionTests {
         transport.holdsSends = true
         let session = makeSession(transport)
         defer { session.cancel() }
-        // The start message is stuck on the socket, so no audio leaves.
         try await eventually { transport.sent.count == 1 }
         for _ in 0..<LiveAudioInput.backlogLimit {
             session.audio.append(Data(repeating: 5, count: 4_800))
@@ -270,8 +261,6 @@ struct LiveTranscriptionTests {
         #expect(recording.sentTexts.last == Self.cancelMessage)
     }
 
-    // MARK: PCM conversion
-
     @Test func convertsAudioFormatsToFramesOfTheServiceAudio() throws {
         let formats: [(rate: Double, channels: AVAudioChannelCount)] = [
             (48_000, 1), (44_100, 1), (16_000, 1), (48_000, 2),
@@ -290,11 +279,9 @@ struct LiveTranscriptionTests {
             let total = sizes.reduce(0, +)
             #expect(!sizes.isEmpty, "\(rate) Hz × \(channels)")
             #expect(fullFrames, "\(rate) Hz × \(channels)")
-            // One second of audio, give or take the converter's 10 ms.
             #expect(abs(total - LiveTranscriptionProtocol.bytesPerSecond) <= 960, "\(rate) Hz × \(channels): \(total) bytes")
             #expect(converter.heardSignal, "\(rate) Hz × \(channels)")
 
-            // A finished converter takes no more audio.
             let extra = try Self.tone(format: format, seconds: 0.1, amplitude: 0.3)
             converter.push(extra[0])
             converter.finish()
@@ -314,8 +301,6 @@ struct LiveTranscriptionTests {
         #expect(!frames.sizes.isEmpty)
         #expect(!converter.heardSignal)
     }
-
-    // MARK: Preferences
 
     @Test func liveModelFollowsTheChoiceAndTheCatalog() {
         let live = DictationPreferences(mode: .live)
@@ -349,8 +334,6 @@ struct LiveTranscriptionTests {
         #expect(DictationPreferencesStore.liveModel(userID: "another-user", defaults: defaults) == nil)
         #expect(DictationPreferencesStore.liveModel(userID: "", defaults: defaults) == nil)
     }
-
-    // MARK: Settings
 
     @Test func settingsOfferLiveModelsOnlyWhenARecordingWouldUseThem() {
         let live = DictationPreferences(mode: .live)
@@ -389,7 +372,6 @@ struct LiveTranscriptionTests {
         #expect(TranscriptionModelSettingsView.note(for: .afterRecording, model: "whisper-1", in: withWhisper) == nil)
         #expect(TranscriptionModelSettingsView.note(for: .live, model: "whisper-1", in: withWhisper) == nil)
 
-        // Automatic follows the service default, which may not stream either.
         let whisperByDefault = TranscriptionModelCatalog(defaultModel: "whisper-1", defaultModelName: "Whisper",
                                                          models: catalog.models + [whisper], realtime: nil)
         #expect(TranscriptionModelSettingsView.note(for: .streaming, model: nil, in: whisperByDefault) == noStreaming)
@@ -420,7 +402,6 @@ struct LiveTranscriptionTests {
 
         let listed = RealtimeTranscriptionCatalog(available: true, defaultModel: "gpt-live-transcribe", models: [paused, live])
         #expect(TranscriptionModelSettingsView.automaticDetail(for: listed) == "Uses the service default, currently GPT Live Transcribe.")
-        // Recording uses the first model when the default isn't listed.
         let unlisted = RealtimeTranscriptionCatalog(available: true, defaultModel: "gpt-missing", models: [paused, live])
         #expect(TranscriptionModelSettingsView.automaticDetail(for: unlisted) == "Uses the service default, currently GPT Transcribe.")
         let recordingCatalog = TranscriptionModelCatalog(
@@ -433,7 +414,6 @@ struct LiveTranscriptionTests {
     @Test func homeNamesTheLiveAndUploadModelsNewRecordingsUse() {
         let catalog = Self.catalog()
         var preferences = DictationPreferences()
-        // Automatic names the model it stands for.
         #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
         #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
         #expect(TranscriptionQuickSettings.modelSummary(preferences, in: nil) == "Automatic")
@@ -446,7 +426,6 @@ struct LiveTranscriptionTests {
         #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == "gpt-transcribe")
         #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "gpt-transcribe")
 
-        // A choice the service no longer lists reads as Automatic, as it records.
         preferences.model = "retired"
         preferences.liveModel = "retired"
         #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == nil)
@@ -454,8 +433,6 @@ struct LiveTranscriptionTests {
         #expect(TranscriptionQuickSettings.liveSelection(preferences, in: catalog) == nil)
         #expect(TranscriptionQuickSettings.liveModelSummary(preferences, in: catalog) == "Auto · gpt-live-transcribe")
     }
-
-    // MARK: Helpers
 
     private func eventually(
         _ condition: () -> Bool,
@@ -556,7 +533,6 @@ struct LiveTranscriptionTests {
         )
     }
 
-    /// A 440 Hz tone on every channel, in 4,096-frame buffers.
     private static func tone(format: AVAudioFormat, seconds: Double, amplitude: Float) throws -> [AVAudioPCMBuffer] {
         var remaining = Int(format.sampleRate * seconds)
         var position = 0
@@ -580,10 +556,6 @@ struct LiveTranscriptionTests {
     }
 }
 
-// MARK: - Doubles
-
-/// A socket that records what the session sends and delivers what a test
-/// says the service sent.
 private final class FakeLiveTransport: LiveTranscriptionTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _sent: [LiveTranscriptionMessage] = []
@@ -594,13 +566,11 @@ private final class FakeLiveTransport: LiveTranscriptionTransport, @unchecked Se
     private var _holdsSends = false
     private var _sendError: (any Error)?
 
-    /// Sends are recorded but never complete, like a stalled connection.
     var holdsSends: Bool {
         get { lock.withLock { _holdsSends } }
         set { lock.withLock { _holdsSends = newValue } }
     }
 
-    /// Every send fails with this, before anything is recorded.
     var sendError: (any Error)? {
         get { lock.withLock { _sendError } }
         set { lock.withLock { _sendError = newValue } }

@@ -1,7 +1,5 @@
 import Foundation
 
-/// Joins checks for the same account and lets a new account start immediately.
-/// A cancelled older check cannot clear the newer check's ownership.
 @MainActor
 final class PurchaseSyncCoordinator {
     private var active: (id: UUID, sessionID: UUID, task: Task<Void, Never>)?

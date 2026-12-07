@@ -14,7 +14,6 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 
-# Before the 2027 model shutdowns, so the models tests pin stay available.
 TEST_TODAY = date(2026, 10, 1)
 
 
@@ -41,8 +40,6 @@ def load_main(tmp_path, monkeypatch, *, validate_audio=False):
     monkeypatch.setenv("ALLOW_DEV_CREDIT", "true")
     monkeypatch.setenv("STOREKIT_VERIFICATION_MODE", "development")
     monkeypatch.setenv("ALLOW_UNVERIFIED_STOREKIT_JWS", "true")
-    # Disable the welcome credit so balance assertions below stay exact; the
-    # signup grant has its own dedicated tests.
     monkeypatch.setenv("SIGNUP_GRANT_ENABLED", "false")
     monkeypatch.setenv("SIGNUP_GRANT_HMAC_SECRET", "test-stable-welcome-key")
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "voicetype.sqlite3"))
@@ -51,8 +48,6 @@ def load_main(tmp_path, monkeypatch, *, validate_audio=False):
 
     main = import_main(monkeypatch)
     if not validate_audio:
-        # Ledger/lifecycle tests use opaque fake clips; real decoder fixtures
-        # and bounds are exercised separately with validate_audio=True.
         async def fake_audio_duration(audio):
             return 1.0
         monkeypatch.setattr(main, "measure_audio_duration", fake_audio_duration)
@@ -216,9 +211,6 @@ def test_storekit_environment_detection_prefers_transaction_environment(tmp_path
     assert main.storekit_environment_from_name(None) is None
     assert main.storekit_environment_from_name("nonsense") is None
 
-    # The transaction's own environment must be tried first, and both real
-    # environments must always be covered so a TestFlight (Sandbox) purchase and
-    # an App Store (Production) purchase each verify against their own signer.
     candidates = main.candidate_storekit_environments(Environment.SANDBOX)
     assert candidates[0] == Environment.SANDBOX
     assert Environment.PRODUCTION in candidates
@@ -324,7 +316,6 @@ def test_audio_minute_pricing_uses_retail_markup(tmp_path, monkeypatch):
 
 def test_transcription_debits_user_after_successful_provider_response(tmp_path, monkeypatch):
     main = load_main(tmp_path, monkeypatch)
-    # Token usage accounting needs a token-priced model.
     monkeypatch.setattr(main, "OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 
     async def fake_transcribe_audio(*args, **kwargs):
@@ -357,7 +348,6 @@ def test_transcription_debits_user_after_successful_provider_response(tmp_path, 
 
 def test_transcription_reservation_blocks_second_provider_call_when_credit_is_held(tmp_path, monkeypatch):
     main = load_main(tmp_path, monkeypatch)
-    # Token usage accounting needs a token-priced model.
     monkeypatch.setattr(main, "OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
     main.MIN_TRANSCRIPTION_RESERVATION_USD_MICROS = 20_000
     calls = 0
@@ -578,7 +568,6 @@ def test_support_page_is_public(tmp_path, monkeypatch):
 
 def test_signup_grant_is_applied_once_on_account_creation(tmp_path, monkeypatch):
     main = load_main(tmp_path, monkeypatch)
-    # The helper disables the grant for exact-balance tests; enable it here.
     main.SIGNUP_GRANT_ENABLED = True
     main.SIGNUP_GRANT_USD_MICROS = 100_000
 
@@ -586,7 +575,6 @@ def test_signup_grant_is_applied_once_on_account_creation(tmp_path, monkeypatch)
         first = auth(client, "alice")
         assert first["payload"]["balance"]["balance_usd_micros"] == 100_000
 
-        # Signing in again must not grant the welcome credit a second time.
         second = auth(client, "alice")
         assert second["payload"]["balance"]["balance_usd_micros"] == 100_000
 
@@ -596,9 +584,6 @@ def test_signup_grant_is_applied_once_on_account_creation(tmp_path, monkeypatch)
 
 
 def test_signup_grant_backfills_on_next_sign_in(tmp_path, monkeypatch):
-    # If the grant was never written (failed grant, crash after account
-    # creation, or the account predates the feature), the next sign-in
-    # self-heals by applying it exactly once.
     main = load_main(tmp_path, monkeypatch)
 
     with TestClient(main.app) as client:
@@ -634,16 +619,11 @@ def test_account_deletion_removes_user_and_cascades_credit(tmp_path, monkeypatch
         deleted = client.delete("/v1/account", headers=alice["headers"])
         assert deleted.status_code == 200, deleted.text
         assert deleted.json()["ok"] is True
-        # No Sign in with Apple server credentials are configured in tests, so the
-        # token cannot be revoked, but deletion still succeeds.
         assert deleted.json()["apple_token_revoked"] is False
 
-        # The old session token is now invalid because the user row is gone.
         after = client.get("/v1/me", headers=alice["headers"])
         assert after.status_code == 401, after.text
 
-        # Re-signing in creates a brand new user (new id) with no leftover credit,
-        # proving the prior ledger rows were removed by ON DELETE CASCADE.
         again = auth(client, "alice")
         assert again["payload"]["user"]["id"] != original_id
         assert again["payload"]["balance"]["balance_usd_micros"] == 0
@@ -709,10 +689,8 @@ def test_a_signed_out_session_cannot_be_used_again(tmp_path, monkeypatch):
         assert client.post("/v1/auth/sign-out", headers=first["headers"]).json() == {"ok": True}
         assert client.get("/v1/me", headers=first["headers"]).status_code == 401
         assert client.post("/v1/auth/sign-out", headers=first["headers"]).status_code == 401
-        # Another device of the same account stays signed in.
         assert client.get("/v1/me", headers=second["headers"]).status_code == 200
 
-        # A token from before sessions were named ends with any sign-out from one.
         import jwt, time as clock
         user_id = client.get("/v1/me", headers=second["headers"]).json()["user"]["id"]
         old = jwt.encode({"iss": main.JWT_ISSUER, "sub": user_id, "iat": int(clock.time()) - 60,

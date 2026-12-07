@@ -44,12 +44,10 @@ final class DictationPreferencesTests: XCTestCase {
         XCTAssertTrue(preferences.remember("宫月", learned: true, heardAs: "工月"))
         XCTAssertEqual(preferences.words.map(\.text), ["宫月", "龚玥"])
         XCTAssertEqual(preferences.words.map(\.heardAs), [["工月"], []])
-        // A spelling saved as its own word is never rewritten into another.
         XCTAssertTrue(preferences.remember("龚玥", learned: true, heardAs: "宫月"))
         XCTAssertEqual(preferences.words.first { $0.text == "龚玥" }?.heardAs, [])
         XCTAssertTrue(preferences.remember("工月"))
         XCTAssertEqual(preferences.words.first { $0.text == "宫月" }?.heardAs, [])
-        // Misheard forms stay on the device; only spellings are sent as hints.
         XCTAssertEqual(Set(preferences.context.vocabulary), ["龚玥", "宫月", "工月"])
     }
 
@@ -80,7 +78,6 @@ final class DictationPreferencesTests: XCTestCase {
         let segmenter = Self.segments(["明天", "和", "工月", "吃饭", "加工", "月饼", "也", "好吃"])
         XCTAssertEqual(preferences.applyingCorrections(to: "明天和工月吃饭，加工月饼也好吃。", segmenter: segmenter),
                        "明天和龚玥吃饭，加工月饼也好吃。")
-        // Without word edges, a fix inside unspaced text waits for punctuation.
         XCTAssertEqual(preferences.applyingCorrections(to: "明天和工月吃饭。工月，你好", segmenter: { _ in [] }),
                        "明天和工月吃饭。龚玥，你好")
         XCTAssertEqual(preferences.applyingCorrections(to: "Github and github.com and githubber, my_github"),
@@ -107,7 +104,6 @@ final class DictationPreferencesTests: XCTestCase {
             CorrectionSuggestion(written: "龚玥", heard: "工月", isSelected: true),
             CorrectionSuggestion(written: "衢州", heard: "曲周", isSelected: true),
         ])
-        // A one-character fix is learned with its neighbour, and a name is learned whole.
         XCTAssertEqual(suggestions("明天和龚月见面", "明天和龚玥见面", words: ["明天", "和", "龚月", "龚玥", "见面"]),
                        [CorrectionSuggestion(written: "龚玥", heard: "龚月", isSelected: true)])
         XCTAssertEqual(suggestions("Meet Kyle Key tomorrow", "Meet Kyle Qi tomorrow", names: ["Kyle Qi"]),
@@ -118,7 +114,6 @@ final class DictationPreferencesTests: XCTestCase {
         XCTAssertEqual(suggestions("see github.com", "see GitHub.com"), [])
         XCTAssertEqual(suggestions("你好, 世界", "你好，世界"), [])
         XCTAssertEqual(suggestions("same", "same"), [])
-        // A misheard form that is an everyday word is only offered as a spelling.
         XCTAssertEqual(suggestions("meet there", "meet Tere", names: ["Tere"]),
                        [CorrectionSuggestion(written: "Tere", heard: nil, isSelected: true)])
         preferences.remember("GitHub", learned: true, heardAs: "github")
@@ -128,8 +123,6 @@ final class DictationPreferencesTests: XCTestCase {
                        [CorrectionSuggestion(written: "John", heard: nil, isSelected: true)])
     }
 
-    /// The system segmenter and word classes alone, as on a device without the
-    /// Chinese word list or name recognition (the simulator has neither).
     func testChineseSuggestionsWithoutNameRecognition() {
         let preferences = DictationPreferences()
         func suggestions(_ original: String, _ edited: String) -> [CorrectionSuggestion] {
@@ -139,10 +132,8 @@ final class DictationPreferencesTests: XCTestCase {
             CorrectionSuggestion(written: "龚玥", heard: "工月", isSelected: true),
             CorrectionSuggestion(written: "衢州", heard: "曲周", isSelected: true),
         ])
-        // A one-character fix takes in the rest of a name the segmenter split up.
         XCTAssertEqual(suggestions("明天和龚月见面", "明天和龚玥见面"), [CorrectionSuggestion(written: "龚玥", heard: "龚月", isSelected: true)])
         XCTAssertEqual(suggestions("明天和龔月見面", "明天和龔玥見面"), [CorrectionSuggestion(written: "龔玥", heard: "龔月", isSelected: true)])
-        // Grammar words are never learned or replaced.
         for (original, edited) in [("下次在见", "下次再见"), ("他们说好了", "她们说好了"), ("说的好", "说得好"), ("我在北京等你", "我在北京等妳")] {
             XCTAssertEqual(suggestions(original, edited), [], original)
         }
@@ -228,7 +219,6 @@ final class DictationPreferencesTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(RecoverableRecording.self, from: legacy).context, .empty)
     }
 
-    /// Word edges for unspaced text, independent of the system segmenter.
     private static func segments(_ words: [String]) -> (String) -> [Range<String.Index>] {
         { text in
             var ranges: [Range<String.Index>] = []

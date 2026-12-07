@@ -1,9 +1,5 @@
 import SwiftUI
 
-// MARK: - The stage
-
-/// The deep green canvas that sign-in and setup play on. Its colours are
-/// fixed: the stage looks the same in light and dark appearance.
 enum Stage {
     static let top = Color(red: 0.165, green: 0.208, blue: 0.141)
     static let bottom = Color(red: 0.063, green: 0.086, blue: 0.055)
@@ -42,7 +38,6 @@ struct StagePrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// A quiet text button on the stage.
 struct StageLinkButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -53,27 +48,19 @@ struct StageLinkButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Motion
-
-/// Every demo is drawn from a single number, the seconds since its loop
-/// began. That keeps the choreography in one place and lets a test draw any
-/// moment of it.
 enum Motion {
     static func clamp(_ value: Double) -> Double { min(1, max(0, value)) }
 
-    /// 0 before `start`, 1 after `end`, eased in between.
     static func ramp(_ time: Double, _ start: Double, _ end: Double) -> Double {
         let x = clamp((time - start) / (end - start))
         return x * x * (3 - 2 * x)
     }
 
-    /// Rises to 1 at `at` and falls back, within `width` on each side.
     static func bump(_ time: Double, at: Double, width: Double = 0.16) -> Double {
         let x = 1 - abs(time - at) / width
         return x <= 0 ? 0 : x * x * (3 - 2 * x)
     }
 
-    /// Overshoots a little on the way to 1, like something landing.
     static func pop(_ time: Double, _ start: Double, _ end: Double) -> Double {
         let x = clamp((time - start) / (end - start))
         guard x > 0 else { return 0 }
@@ -83,19 +70,15 @@ enum Motion {
     }
 }
 
-/// Where the demo's fingertip is, and when it taps.
 struct FingerPath {
     struct Stop {
-        /// When the finger arrives.
         let time: Double
         let point: CGPoint
         var taps = false
     }
 
     let stops: [Stop]
-    /// How long each move takes.
     var travel = 0.6
-    /// A tap lands this long after arriving.
     static let tapDelay = 0.14
 
     func position(at time: Double) -> CGPoint {
@@ -114,19 +97,16 @@ struct FingerPath {
 
     var tapTimes: [Double] { stops.filter(\.taps).map { $0.time + Self.tapDelay } }
 
-    /// How far the fingertip is pressed in, 0...1.
     func press(at time: Double) -> Double {
         tapTimes.map { Motion.bump(time, at: $0, width: 0.14) }.max() ?? 0
     }
 
-    /// The ring that spreads from the latest tap, 0...1, or nil with none.
     func ripple(at time: Double) -> Double? {
         guard let last = tapTimes.last(where: { $0 <= time }), time - last < 0.55 else { return nil }
         return (time - last) / 0.55
     }
 }
 
-/// The fingertip the demos move around: it shows where to tap.
 struct TouchDot: View {
     let press: Double
     let ripple: Double?
@@ -150,12 +130,9 @@ struct TouchDot: View {
     }
 }
 
-/// Runs a demo: gives it the seconds since its loop began, over and over.
 struct DemoClock<Content: View>: View {
     let period: Double
-    /// Draws this one moment instead of playing. For still pictures.
     var fixedTime: Double?
-    /// The moment shown when the system asks for less motion.
     let stillTime: Double
     @ViewBuilder var content: (Double) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -175,7 +152,6 @@ struct DemoClock<Content: View>: View {
     }
 }
 
-/// Draws its content at a fixed design size and scales it to the room it gets.
 struct FitScale<Content: View>: View {
     let design: CGSize
     var maxScale: CGFloat = 1.35
@@ -192,11 +168,9 @@ struct FitScale<Content: View>: View {
     }
 }
 
-/// A row of bars moving like a voice.
 struct WaveBars: View {
     let count: Int
     let time: Double
-    /// 0 is silence, 1 is speech.
     let amplitude: Double
     var color = Stage.amber
     var barWidth: CGFloat = 3
@@ -222,14 +196,9 @@ struct WaveBars: View {
     }
 }
 
-// MARK: - The phone the demos play on
-
-/// The iPhone the demos play on: a whole one, or only its lower part with the
-/// top fading away, for demos about the keyboard.
 struct PhoneFrame<Screen: View>: View {
     enum Shape {
         case whole
-        /// The bottom of a phone; its top runs off.
         case lowerPart
     }
 
@@ -283,7 +252,6 @@ struct PhoneFrame<Screen: View>: View {
     }
 }
 
-/// The look of iOS itself inside the demos. Light, like most people's Settings.
 private enum MockOS {
     static let grouped = Color(red: 0.949, green: 0.949, blue: 0.969)
     static let label = Color(red: 0.06, green: 0.06, blue: 0.07)
@@ -315,7 +283,6 @@ private struct MockStatusBar: View {
 }
 
 private struct MockSwitch: View {
-    /// 0 is off, 1 is on.
     let on: Double
 
     var body: some View {
@@ -430,7 +397,6 @@ private struct MockSettingsPage<Rows: View>: View {
     }
 }
 
-/// The question iOS asks, with its two answers. `press` darkens "Allow".
 private struct MockAlert: View {
     let title: String
     var dark = false
@@ -467,15 +433,10 @@ private struct MockAlert: View {
     }
 }
 
-// MARK: - Demo: turning the keyboard on in Settings
-
-/// The trip through Settings, tap by tap: Keyboards, the VoiceType switch,
-/// Allow Full Access, and "Allow" in the question that follows.
 struct SettingsDemo: View {
     let time: Double
 
     static let period = 9.4
-    /// A moment with everything turned on.
     static let stillTime = 7.6
     static let screen = CGSize(width: 270, height: 352)
     static let rowHeight: CGFloat = 44
@@ -576,7 +537,6 @@ struct SettingsDemo: View {
     }
 }
 
-/// The amber check that lands on a demo when its last tap is done.
 struct DoneBadge: View {
     var size: CGFloat = 46
 
@@ -593,12 +553,8 @@ struct DoneBadge: View {
     }
 }
 
-// MARK: - Demo: allowing the microphone
-
-/// The microphone question and the tap that answers it, then a voice.
 struct MicrophoneDemo: View {
     let time: Double
-    /// Already allowed: no question, only the voice.
     var granted = false
 
     static let period = 6.2
@@ -661,8 +617,6 @@ struct MicrophoneDemo: View {
     }
 }
 
-/// For someone who said no to the microphone: the switch in Settings that
-/// turns it back on.
 struct MicrophoneSettingsDemo: View {
     let time: Double
 
@@ -711,10 +665,6 @@ struct MicrophoneSettingsDemo: View {
     }
 }
 
-// MARK: - Demos: the keyboard itself
-
-/// The bottom of a phone with a keyboard up. Two stories play on it: getting
-/// to VoiceType with the globe key, and dictating a sentence.
 struct KeyboardDemo: View {
     enum Story {
         case switching
@@ -841,7 +791,6 @@ struct KeyboardDemo: View {
             .frame(width: width, height: 27)
     }
 
-    /// The VoiceType keyboard as it is: the mark, the mic bar, return, delete.
     private func voiceTypeKeys(recording: Double) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 5) {
@@ -888,7 +837,6 @@ struct KeyboardDemo: View {
         .background(DarkKeys.board)
     }
 
-    /// The strip under every keyboard, with the globe key that changes it.
     private func systemBar(highlight: Double) -> some View {
         HStack {
             Image(systemName: "globe")
@@ -908,7 +856,6 @@ struct KeyboardDemo: View {
     }
 }
 
-/// The keyboard in dark appearance, which is how it shows during setup.
 private enum DarkKeys {
     static let board = Color(red: 0.110, green: 0.110, blue: 0.118)
     static let surface = Color(red: 0.173, green: 0.173, blue: 0.184)
@@ -917,10 +864,6 @@ private enum DarkKeys {
     static let key = Color.white.opacity(0.3)
 }
 
-// MARK: - Sign-in hero
-
-/// What VoiceType does, playing by itself: a voice, and the sentence it
-/// becomes, a word at a time.
 struct VoiceHero: View {
     let time: Double
 
@@ -975,7 +918,6 @@ struct VoiceHero: View {
         }
     }
 
-    /// Each word comes in as it is "heard", between 0.6 s and 3.1 s.
     private func sentence(_ line: Line, local: Double) -> AttributedString {
         var result = AttributedString()
         let step = 2.5 / Double(line.tokens.count)
@@ -989,9 +931,6 @@ struct VoiceHero: View {
     }
 }
 
-// MARK: - Small pieces
-
-/// An arrow that keeps nudging toward what to tap.
 struct BouncingArrow: View {
     var systemName = "arrow.down"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1013,10 +952,8 @@ struct BouncingArrow: View {
     }
 }
 
-/// A ring that draws itself and a check that lands in it.
 struct DrawnCheck: View {
     var size: CGFloat = 92
-    /// Off for still pictures.
     var animates = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDrawn = false

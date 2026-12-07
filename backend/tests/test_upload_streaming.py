@@ -50,8 +50,6 @@ def test_streamed_oversized_upload_stops_early_and_closes_partial_file(tmp_path,
             headers["Content-Length"] = declared_length
         response = streamed_post(main, headers, body())
         assert response.status_code == 413, response.text
-        # At most one transport chunk beyond the bounded envelope is received;
-        # the rest of the 2 MiB stream is never consumed or written to disk.
         assert sum(sent) <= main.MAX_AUDIO_BYTES + 65536 + 65536
         assert len(sent) < 32
         assert spooled and all(file.closed for file in spooled)

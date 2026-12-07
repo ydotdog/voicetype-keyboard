@@ -18,8 +18,6 @@ def test_app_and_keyboard_share_versions_and_the_app_does_not_run_in_the_backgro
     keyboard = plist('VoiceTypeKeyboard/Info.plist')
     for key in ('CFBundleShortVersionString', 'CFBundleVersion'):
         assert app[key] == keyboard[key]
-    # The keyboard records by itself, so the app keeps no microphone open behind
-    # other apps and shows no Live Activity.
     assert 'UIBackgroundModes' not in app
     assert 'NSSupportsLiveActivities' not in app
     assert not (ROOT / 'VoiceTypeLiveActivity').exists()

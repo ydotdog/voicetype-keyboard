@@ -1,9 +1,6 @@
 import AVFoundation
 import UIKit
 
-/// Dictation the keyboard does by itself: it records, sends the clip for
-/// transcription and hands back the text, so the user never leaves the app
-/// they are typing in.
 @MainActor
 final class KeyboardLocalDictation {
     enum Phase: Equatable {
@@ -14,18 +11,11 @@ final class KeyboardLocalDictation {
     }
 
     enum Outcome: Equatable {
-        /// The final, corrected text, and the account it was dictated as. It
-        /// is already in that account's History.
         case transcript(String, as: String)
-        /// Nothing worth transcribing was recorded.
         case discarded
-        /// The microphone was let go of before anything could be recorded.
         case tooShort
         case noSpeech
-        /// `keepsDraft` when the words typed while speaking were heard by a
-        /// live session, whose audio is charged however the clip ends.
         case failed(String, keepsDraft: Bool = false)
-        /// The microphone could not be opened from the keyboard.
         case captureUnavailable
     }
 
@@ -35,8 +25,6 @@ final class KeyboardLocalDictation {
         let requestID: UUID
         let credential: KeyboardCredential
         let context: DictationContext
-        /// How long to wait if the service is still finishing an earlier
-        /// attempt with the same `requestID` (such as a live session).
         var patience: TimeInterval = 0
     }
 
@@ -48,39 +36,21 @@ final class KeyboardLocalDictation {
         var transcribe: @MainActor (Upload, @escaping @MainActor @Sendable (String) -> Void) async throws -> TranscriptionResponse
         var corrected: @MainActor (_ text: String, _ userID: String) -> String
         var publish: @MainActor (TranscriptSnapshot, _ balance: String, _ userID: String) -> Void
-        /// Takes back what `publish` wrote, when the account changed meanwhile.
         var retract: @MainActor (TranscriptSnapshot, _ balance: String, _ userID: String) -> Void = { _, _, _ in }
-        /// The account the app is on now, or nil when it is signed out. Kept
-        /// in the shared defaults, so unlike `credential` it can still be read
-        /// when the Keychain cannot.
         var account: @MainActor () -> String? = { KeyboardCredentialStore.owner }
         var inbox: KeyboardClipInbox?
-        /// The live model for a new clip, or nil to upload once recording ends.
         var liveModel: @MainActor (_ userID: String) -> String? = { _ in nil }
         var makeLiveTransport: (@MainActor (_ token: String, _ requestID: UUID) throws -> any LiveTranscriptionTransport)? = nil
-        /// How long to wait for the live transcript after `commit` before
-        /// falling back to uploading the clip.
         var liveResultTimeout: Duration = .seconds(15)
-        /// How long a fallback upload waits for a still-running live session
-        /// with the same `requestID`.
         var fallbackPatience: TimeInterval = 40
-        /// How long an answer about the session and permission is reused. The
-        /// keyboard asks several times a second.
         var availabilityLifetime: TimeInterval = 2
-        /// Kept after the user lets go, so the last syllable isn't clipped.
         var stopTail: TimeInterval = 0.15
         var minimumDuration: TimeInterval = KeyboardClipInbox.shortestClip
-        /// How long the keyboard waits for a result before the user may stop
-        /// waiting. Not at once: a second tap right after letting go is
-        /// usually not meant to give up on the text.
         var stopWaitingAfter: TimeInterval = 8
         var maximumDuration: TimeInterval = RecordingSessionPolicy.maximumClipDuration
-        /// Adds captured audio to the clip's file. Throws when storage refuses it.
         var append: @MainActor (KeyboardClipWriter, Data) throws -> RecordingAudioLevelReading = { try $0.append($1) }
-        /// Where a clip is written while it is being recorded.
         var recordingDirectory: URL = FileManager.default.temporaryDirectory
 
-        /// Never records. The keyboard then only links to the app.
         static var unavailable: Environment {
             Environment(
                 microphoneGranted: { false }, credential: { nil }, makeCapture: { _ in nil },
@@ -90,8 +60,6 @@ final class KeyboardLocalDictation {
         }
 
         static var live: Environment {
-            // The app's copy of the settings in the shared container. Its own
-            // defaults are not visible from here.
             @MainActor func shared() -> UserDefaults { UserDefaults(suiteName: AppConstants.appGroup) ?? UserDefaults() }
             return Environment(
                 microphoneGranted: { AVAudioApplication.shared.recordPermission == .granted },
@@ -146,19 +114,12 @@ final class KeyboardLocalDictation {
     }
 
     private(set) var phase: Phase = .idle
-    /// Raw words heard so far while the clip transcribes. A preview only.
-    /// What has been heard of the clip so far. Empty once the app is on
-    /// another account than the one the clip was started as: its words are
-    /// not shown or typed for anyone else.
     var partialText: String {
         guard let clip, environment.account() == clip.credential.userID else { return "" }
         return heardText
     }
     private var heardText = ""
 
-    /// Whether the app is on `userID` right now. The app is another process
-    /// and can change account at any moment, so this is asked again at the
-    /// point text is typed, not only when a result arrives.
     func isCurrentAccount(_ userID: String) -> Bool {
         environment.account() == userID
     }
@@ -169,14 +130,10 @@ final class KeyboardLocalDictation {
         onChange?()
     }
 
-    /// Writes a result where the app reads it for `userID` only.
     static func publish(_ snapshot: TranscriptSnapshot, balance: String, userID: String) {
         SharedTranscriptStore.publish(snapshot, for: userID)
-        // The balance is the app's to show, from the service. Written here
-        // it could outlive the account it belongs to.
         KeyboardPresenceStore.notifyChanged()
     }
-    /// Where the hidden recorder lives. It has to be on screen to record.
     weak var hostView: UIView?
     var onChange: (() -> Void)?
     var onOutcome: ((Outcome) -> Void)?
@@ -184,8 +141,6 @@ final class KeyboardLocalDictation {
     private let environment: Environment
     private var capture: (any KeyboardVoiceCapturing)?
     private var writer: KeyboardClipWriter?
-    /// The clip's audio kept where the app finds it if iOS ends this keyboard
-    /// while it records. Removed once the clip is saved or dropped.
     private var journal: KeyboardClipJournal?
     private var liveStream: LiveStream?
     private var liveUnavailableUserID: String?
@@ -196,7 +151,6 @@ final class KeyboardLocalDictation {
     private var isStopping = false
     private var availability: (value: Bool, uptime: TimeInterval)?
     private var stopTask: Task<Void, Never>?
-    /// When the clip began waiting for its transcript.
     private var transcribingSince: TimeInterval?
     private var waitKeepsDraft = false
 
@@ -209,8 +163,6 @@ final class KeyboardLocalDictation {
         liveStream?.session.end()
     }
 
-    /// Whether a tap can start a recording here. False links to the app,
-    /// where the user signs in and allows the microphone.
     var isAvailable: Bool {
         let now = ProcessInfo.processInfo.systemUptime
         if let availability, now >= availability.uptime, now - availability.uptime < environment.availabilityLifetime {
@@ -221,7 +173,6 @@ final class KeyboardLocalDictation {
         return value
     }
 
-    /// The newest level of the clip being recorded, or nil once it is stale.
     var levelSample: RecordingAudioLevelSample? {
         guard phase == .recording, let level,
               ProcessInfo.processInfo.systemUptime - levelUptime <= RecordingAudioLevelStore.freshnessWindow.upperBound
@@ -232,7 +183,6 @@ final class KeyboardLocalDictation {
     @discardableResult
     func start() -> Bool {
         availability = nil
-        // Also without a session: audio left behind must not wait for a sign-in.
         if phase == .idle { Self.removeAbandonedRecordings(in: environment.recordingDirectory) }
         guard phase == .idle, isAvailable, let hostView, let credential = environment.credential() else { return false }
         if capture == nil {
@@ -257,9 +207,6 @@ final class KeyboardLocalDictation {
 
     private static let recordingPrefix = "keyboard-clip-"
 
-    /// A keyboard that iOS ended while recording leaves its unfinished audio
-    /// behind, and nothing will ever send it. A clip in use is at most minutes
-    /// old, so only files older than `age` are removed.
     static func removeAbandonedRecordings(in directory: URL, olderThan age: TimeInterval = 3600, now: Date = Date()) {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey]
@@ -272,8 +219,6 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// Ends the recording and transcribes it. Asked while the microphone is
-    /// still opening, it takes effect as soon as recording begins.
     func finish() {
         switch phase {
         case .starting:
@@ -285,15 +230,11 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// Whether the user may stop waiting for the transcript.
     var canStopWaiting: Bool {
         guard phase == .transcribing, let transcribingSince else { return false }
         return ProcessInfo.processInfo.systemUptime - transcribingSince >= environment.stopWaitingAfter
     }
 
-    /// Frees the keyboard from a transcript that is taking long. The request
-    /// goes on: its text arrives in History, or its recording is offered
-    /// there to retry. Nothing is typed when it arrives.
     func stopWaiting() {
         guard canStopWaiting else { return }
         guard let clip, isStillAccount(of: clip) else {
@@ -303,7 +244,6 @@ final class KeyboardLocalDictation {
         conclude(.failed("Stopped waiting — the text or the recording will be in History", keepsDraft: waitKeepsDraft))
     }
 
-    /// Drops a recording that has not been sent yet.
     func cancel() {
         guard phase == .starting || phase == .recording || isStopping else { return }
         stopTask?.cancel()
@@ -314,19 +254,12 @@ final class KeyboardLocalDictation {
         reset()
     }
 
-    /// The keyboard is leaving the screen. Speech already recorded is still
-    /// transcribed and kept in History; a microphone that was only opening is
-    /// closed again.
     func keyboardWillDisappear() {
         if phase == .starting {
             cancel()
             return
         }
         guard phase == .recording || isStopping else { return }
-        // iOS may suspend the keyboard as soon as it is off screen, so the
-        // recording is closed and saved now instead of after the capture's
-        // own stop, which answers later. Only the last fraction of a second
-        // still on its way from the microphone is given up.
         stopTask?.cancel()
         capture?.cancel()
         isStopping = true
@@ -402,16 +335,11 @@ final class KeyboardLocalDictation {
                 abandon()
                 return
             }
-            // Audio still on its way from the microphone once the longest
-            // clip is reached would make it longer than the service accepts.
             guard writer.duration < environment.maximumDuration else { return }
             let reading: RecordingAudioLevelReading
             do {
                 reading = try environment.append(writer, data)
             } catch {
-                // Storage refused the audio, so nothing said from here on can
-                // be kept. Stop now instead of appearing to record: what was
-                // saved until this moment is transcribed.
                 stopTask?.cancel()
                 capture?.cancel()
                 if writer.duration < environment.minimumDuration {
@@ -427,11 +355,8 @@ final class KeyboardLocalDictation {
                 return
             }
             if let journal, (try? journal.append(data)) == nil {
-                // The keyboard's own file still has the audio; only the copy
-                // kept for an ended keyboard is given up.
                 dropJournal()
             }
-            // The live session takes no more than the longest clip, to the sample.
             if let liveStream, liveStream.session.outcome == nil, writer.duration <= environment.maximumDuration {
                 liveStream.converter.push(pcm16Mono: data)
             }
@@ -448,8 +373,6 @@ final class KeyboardLocalDictation {
                 discardRecording()
                 conclude(.captureUnavailable)
             } else if phase == .recording || isStopping {
-                // The microphone was taken away, by a call for example. What
-                // was said until then is still worth transcribing.
                 stopTask?.cancel()
                 isStopping = true
                 transcribeRecording()
@@ -457,15 +380,10 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// A clip is recorded, sent and paid for as the account it was started
-    /// as. Once the app has left that account, whoever speaks next is not
-    /// that account's to record or to charge.
     private func isStillAccount(of clip: Clip) -> Bool {
         environment.account() == clip.credential.userID
     }
 
-    /// Ends a clip whose account has left: the microphone closes and nothing
-    /// of it is sent or kept.
     private func abandon() {
         stopTask?.cancel()
         capture?.cancel()
@@ -478,7 +396,6 @@ final class KeyboardLocalDictation {
     private func beginStopping(tail: TimeInterval? = nil) {
         guard phase == .recording, !isStopping else { return }
         isStopping = true
-        // Show "Transcribing" the moment the user lets go.
         setPhase(.transcribing)
         let tail = tail ?? environment.stopTail
         guard tail > 0 else {
@@ -492,8 +409,6 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// Opens a live WebSocket session alongside the local clip writer when the
-    /// user chose Live mode. Failure to start leaves the clip to upload on stop.
     private func startLiveStream(for clip: Clip, sampleRate: Double) {
         guard let makeLiveTransport = environment.makeLiveTransport,
               liveUnavailableUserID != clip.credential.userID,
@@ -547,10 +462,6 @@ final class KeyboardLocalDictation {
         transcribingSince = ProcessInfo.processInfo.systemUptime
         waitKeepsDraft = live != nil
 
-        // From here the audio must survive this keyboard: iOS can end it
-        // while the request is in flight. Store it before committing the live
-        // session so the app can adopt and retry with the same request ID even
-        // if iOS stops the keyboard before the commit finishes.
         var fileURL = clip.recordingURL
         var isSaved = false
         if let inbox = environment.inbox,
@@ -561,15 +472,11 @@ final class KeyboardLocalDictation {
             fileURL = stored
             isSaved = true
         }
-        // Saved, the clip no longer needs its copy. Not saved, the copy stays
-        // until the clip is done with, in case iOS ends this keyboard first.
         if isSaved { dropJournal() } else { journal = nil }
         if let live, live.session.outcome == nil {
             live.converter.finish()
             live.session.commit(audioSeconds: duration)
         }
-        // Drop the PCM converter now so only the session stays alive while
-        // waiting for the result or falling back to upload.
         let liveSession = live?.session
         let clipCreatedAt = clip.createdAt
         let upload = Upload(
@@ -579,7 +486,6 @@ final class KeyboardLocalDictation {
         )
         Task { [weak self, environment] in
             let inbox = isSaved ? environment.inbox : nil
-            // Tells the app this keyboard is still working on the clip.
             let heartbeat = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(KeyboardClipInbox.heartbeat))
@@ -604,15 +510,6 @@ final class KeyboardLocalDictation {
                 }
                 let text = environment.corrected(response.transcript, upload.credential.userID)
                 let snapshot = TranscriptSnapshot(id: response.id, text: text, createdAt: Date(), chargeText: response.charge.formatted)
-                // The request was sent as one account. If the app has signed out
-                // or into another since, the words and the balance are not the
-                // current account's: they go neither into its history nor into
-                // the field. The result is written under the account it was
-                // sent as, so the account the app is on never reads it, and is
-                // taken back here when that account has left meanwhile.
-                // Whether it has left is the app's word, not the Keychain's: a
-                // session that cannot be read just now is still the same
-                // account, and its paid result is kept.
                 var belongs = environment.account() == upload.credential.userID
                 if belongs {
                     environment.publish(snapshot, response.balance.formatted, upload.credential.userID)
@@ -624,11 +521,6 @@ final class KeyboardLocalDictation {
                 if belongs {
                     inbox?.remove(upload.requestID)
                 } else {
-                    // Shown to nobody here. The saved clip stays for the app to
-                    // deal with as it does with any clip of an account: removed
-                    // on a sign-out, offered again to the same account after a
-                    // session that only expired, where the service returns
-                    // this result without a second charge.
                     inbox?.update(upload.requestID, state: .failed)
                 }
                 if !isSaved {
@@ -639,7 +531,6 @@ final class KeyboardLocalDictation {
             } catch {
                 let belongs = environment.account() == upload.credential.userID
                 if (error as? BackendClientError)?.isNoSpeech == true {
-                    // Retrying a silent clip cannot help and would be paid for again.
                     inbox?.remove(upload.requestID)
                     if !isSaved {
                         try? FileManager.default.removeItem(at: upload.fileURL)
@@ -647,9 +538,6 @@ final class KeyboardLocalDictation {
                     }
                     outcome = belongs ? .noSpeech : .discarded
                 } else if !belongs {
-                    // The account left while the request was in flight: do not
-                    // re-save its audio into the inbox, keep its live draft in
-                    // the field, or show its failure notice to another account.
                     if isSaved {
                         inbox?.update(upload.requestID, state: .failed)
                     } else {
@@ -658,10 +546,6 @@ final class KeyboardLocalDictation {
                     }
                     outcome = .discarded
                 } else {
-                    // A clip that could not be saved before it was sent is
-                    // offered to the inbox once more: the request may have
-                    // reached the service and been charged, and only the
-                    // saved clip can ask for that result again.
                     var kept = isSaved
                     if isSaved {
                         inbox?.update(upload.requestID, state: .failed)
@@ -673,12 +557,9 @@ final class KeyboardLocalDictation {
                         kept = true
                         environment.inbox?.removeJournal(upload.requestID)
                     } else {
-                        // The copy kept while recording is what the app can
-                        // still recover; it stays.
                         try? FileManager.default.removeItem(at: upload.fileURL)
                         kept = environment.inbox?.journalIDs().contains(upload.requestID) == true
                     }
-                    // Text a live session typed was paid for: it stays.
                     outcome = .failed(Self.message(for: error, isSaved: kept), keepsDraft: liveSession != nil)
                 }
             }
@@ -687,7 +568,6 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// The live transcript of a clip, or nil to upload the saved recording instead.
     private static func liveTranscript(
         from session: LiveTranscriptionSession,
         onUnavailable: @MainActor () -> Void

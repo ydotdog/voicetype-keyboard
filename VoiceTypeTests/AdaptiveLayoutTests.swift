@@ -3,17 +3,12 @@ import UIKit
 import XCTest
 @testable import VoiceType
 
-/// Checks when a page's two groups stack and when they sit side by side.
-///
-/// The window widths are approximate iPhone Duo sizes in points. A page's
-/// content is 24 pt narrower than its window on each side.
 @MainActor
 final class AdaptiveLayoutTests: XCTestCase {
     private let stackedHeight: CGFloat = 100 + 24 + 60
     private let columnsHeight: CGFloat = 100
 
     func testCompactWindowsStackTheGroups() {
-        // Half of the open display in each orientation, closed, and open in portrait.
         for width in [334, 466, 475, 669] as [CGFloat] {
             XCTAssertEqual(pageHeight(windowWidth: width), stackedHeight, accuracy: 0.5, "window width \(width)")
         }
@@ -33,8 +28,6 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(pageHeight(windowWidth: 951, typeSize: .accessibility3), stackedHeight, accuracy: 0.5)
     }
 
-    /// The height of a page whose groups are 100 pt and 60 pt tall: 184 pt when
-    /// they stack with the default 24 pt gap, 100 pt when they share a row.
     private func pageHeight(windowWidth: CGFloat, typeSize: DynamicTypeSize = .large) -> CGFloat {
         let page = PageColumns {
             Color.red.frame(height: 100)

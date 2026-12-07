@@ -107,7 +107,6 @@ def test_multilingual_hints_map_languages_and_keywords():
     assert "繁體中文" in prompt and "龔玥" not in prompt
     assert multilingual_hints(parse_context('["ja"]'))[0] == ["ja"]
     assert multilingual_hints(parse_context(), "EN") == (["en"], [], None)
-    # The provider rejects a whole request over one malformed code.
     assert multilingual_hints(parse_context(), "english")[0] == []
     assert multilingual_hints(parse_context(), "zh-HK")[0] == ["zh-hk"]
 

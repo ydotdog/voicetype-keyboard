@@ -269,7 +269,6 @@ def test_restore_succeeds_even_with_blank_or_invalid_form_fields(owner, monkeypa
     saved = post(c, "config", first)
     assert saved.status_code == 200
     rev = saved.json()["current"]["revision"]
-    # Testing and applying a restore must work even if unsaved form fields are empty/invalid.
     restore_req = dict(model="", account_id="invalid spaces!", api_key="",
                        expected_revision=rev, restore_revision="environment", test_token="")
     tested = post(c, "test", restore_req)

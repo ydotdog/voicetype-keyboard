@@ -1,8 +1,5 @@
 name: iOS tests
 
-# Builds the app and the keyboard extension for an
-# iOS simulator and runs both test bundles. Every job uploads its logs, the
-# snapshot images the tests render and screenshots of the simulator's display.
 on:
   push:
     paths:
@@ -35,9 +32,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # xcode-27 is GitHub's preview image with Xcode 27. It is the only hosted
-        # image with an iPhone Duo simulator, and its job may fail for reasons
-        # that have nothing to do with this project.
         include:
           - runner: macos-26
             xcode: "26.3"
@@ -57,7 +51,7 @@ jobs:
       SIM_OS: ${{ matrix.ios }}
     steps:
       - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: src
           persist-credentials: false
@@ -80,8 +74,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 17
         run: bash src/scripts/ci/run_ios_tests.sh onscreen
-      # An iPhone Duo is closed until something turns its hinge. These steps open
-      # it flat and then half way, and show the pages on the inner display.
       - name: Open the iPhone Duo and show the pages
         if: ${{ always() && matrix.slug == 'iphone-duo' }}
         continue-on-error: true
@@ -94,7 +86,7 @@ jobs:
         run: bash src/scripts/ci/run_ios_tests.sh unfolded half-open
       - name: Upload logs and images
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ios-tests-${{ matrix.slug }}
           path: out

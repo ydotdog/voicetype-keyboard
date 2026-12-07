@@ -3,13 +3,6 @@ import SwiftUI
 import XCTest
 @testable import VoiceType
 
-/// Renders the App Store screenshots: 1320 × 2868 px on an iPhone simulator and
-/// 2064 × 2752 px on an iPad one.
-///
-/// The keyboard in them is the real one, from the images the keyboard's own
-/// layout test writes; the app pages are the app's views. Only the app being
-/// typed into is drawn here. Run through `scripts/render_store_screenshots.sh`,
-/// which passes the three paths below. Without them the test is skipped.
 @MainActor
 final class StoreScreenshotTests: XCTestCase {
     func testRenderStoreScreenshots() async throws {
@@ -38,7 +31,6 @@ final class StoreScreenshotTests: XCTestCase {
             try XCTUnwrap(image.pngData()).write(to: file, options: .atomic)
         }
 
-        // 1. What it is.
         try await save("say-it", Shot(
             kit: kit, dark: true, logo: true, first: "Say it.", second: "It's typed.",
             detail: "A voice keyboard for the apps\nyou already use.", bleeds: false
@@ -49,7 +41,6 @@ final class StoreScreenshotTests: XCTestCase {
             }
         })
 
-        // 2. How you use it.
         try await save("tap-or-hold", Shot(
             kit: kit, dark: false, logo: false, first: "Tap to talk.", second: "Or just hold.",
             detail: "Your words land where the cursor is. You never leave the app you're in.", bleeds: false
@@ -59,7 +50,6 @@ final class StoreScreenshotTests: XCTestCase {
             }
         })
 
-        // 3. Live.
         try await save("live", Shot(
             kit: kit, dark: true, logo: false, first: "Watch your words", second: "appear.",
             detail: "Live mode types while you're still talking.", bleeds: false
@@ -69,7 +59,6 @@ final class StoreScreenshotTests: XCTestCase {
             }
         })
 
-        // 4. Languages and vocabulary.
         let userID = "store-shot-\(UUID().uuidString)"
         defer { DictationPreferencesStore.clear(userID: userID) }
         var preferences = DictationPreferences()
@@ -89,9 +78,6 @@ final class StoreScreenshotTests: XCTestCase {
             Device(kit: kit, lowerPart: false, height: kit.screen.height) { AppScene(kit: kit, page: dictation) }
         })
 
-        // 5. History.
-        // Pinned to this morning so the times match the 9:41 status bar and
-        // the grouping does not depend on when the screenshots are rendered.
         let now = Calendar.current.date(bySettingHour: 9, minute: 40, second: 0, of: Date()) ?? Date()
         let transcripts = [
             TranscriptSnapshot(id: "1", text: "Running five minutes late, start without me.",
@@ -116,7 +102,6 @@ final class StoreScreenshotTests: XCTestCase {
             Device(kit: kit, lowerPart: false, height: kit.screen.height) { AppScene(kit: kit, page: history) }
         })
 
-        // 6. Price. The packs and prices are the ones in the StoreKit file.
         let session = try SKTestSession(contentsOf: URL(fileURLWithPath: products))
         session.disableDialogs = true
         let savedBalance = SharedAccountStore.balanceText
@@ -135,7 +120,6 @@ final class StoreScreenshotTests: XCTestCase {
         })
     }
 
-    /// One of the app's pages at the size of the device's screen below its status bar.
     private func appPage<Content: View>(_ content: Content, tab: VoiceTypeTab, standalone: Bool = false, kit: Kit) async throws -> UIImage {
         let page = ZStack {
             AppTheme.background.ignoresSafeArea()
@@ -148,7 +132,6 @@ final class StoreScreenshotTests: XCTestCase {
             }
         }
         .environment(\.colorScheme, .light)
-        // A sheet's own bar leaves room for the status bar; a tab's page starts below it.
         let height = kit.screen.height - (standalone ? 0 : kit.statusBar)
         return try await render(page, size: CGSize(width: kit.screen.width, height: height),
                                 scale: kit.scale, delay: .milliseconds(700))
@@ -176,7 +159,6 @@ final class StoreScreenshotTests: XCTestCase {
         hosting.view.layoutIfNeeded()
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
-        // App Store Connect refuses images with an alpha channel.
         format.opaque = true
         return UIGraphicsImageRenderer(bounds: hosting.view.bounds, format: format).image { _ in
             XCTAssertTrue(hosting.view.drawHierarchy(in: hosting.view.bounds, afterScreenUpdates: true))
@@ -184,30 +166,22 @@ final class StoreScreenshotTests: XCTestCase {
     }
 }
 
-// MARK: - Sizes
-
-/// The sizes of one device's screenshots, in points.
 private struct Kit {
     let pad: Bool
 
     var canvas: CGSize { pad ? CGSize(width: 1032, height: 1376) : CGSize(width: 440, height: 956) }
     var scale: CGFloat { pad ? 2 : 3 }
-    /// The screen of the device drawn in the screenshot.
     var screen: CGSize { pad ? CGSize(width: 669, height: 892) : CGSize(width: 390, height: 844) }
     var statusBar: CGFloat { pad ? 26 : 54 }
     var bezel: CGFloat { pad ? 14 : 8 }
     var radius: CGFloat { pad ? 30 : 54 }
     var deviceScale: CGFloat { pad ? 1.2 : 0.95 }
-    /// How much of the screen a keyboard scene shows.
     var sceneHeight: CGFloat { pad ? 626 : 574 }
     var headline: CGFloat { pad ? 96 : 58 }
     var detail: CGFloat { pad ? 31 : 20 }
     var top: CGFloat { pad ? 96 : 82 }
-    /// Text in the app being typed into.
     var body: CGFloat { pad ? 20 : 17 }
 }
-
-// MARK: - The frame
 
 private struct Shot<Content: View>: View {
     let kit: Kit
@@ -216,7 +190,6 @@ private struct Shot<Content: View>: View {
     let first: String
     let second: String
     let detail: String
-    /// Whether the device runs off the bottom edge.
     let bleeds: Bool
     @ViewBuilder var device: Content
 
@@ -273,11 +246,9 @@ private struct Shot<Content: View>: View {
     }
 }
 
-/// An iPhone or iPad: all of it, or its lower part with the top fading away.
 private struct Device<Screen: View>: View {
     let kit: Kit
     let lowerPart: Bool
-    /// The height of the screen shown.
     let height: CGFloat
     @ViewBuilder var screen: Screen
 
@@ -313,9 +284,6 @@ private struct Device<Screen: View>: View {
     }
 }
 
-// MARK: - What is on the device
-
-/// One of the app's pages under a status bar.
 private struct AppScene: View {
     let kit: Kit
     let page: UIImage
@@ -360,7 +328,6 @@ private struct StatusBar: View {
     }
 }
 
-/// The colours of the app being typed into.
 private struct HostColors {
     let dark: Bool
 
@@ -373,7 +340,6 @@ private struct HostColors {
     var caret: Color { dark ? Stage.amber : Color(red: 0.878, green: 0.631, blue: 0.102) }
 }
 
-/// The real keyboard, with the strip iOS draws under it.
 private struct KeyboardBlock: View {
     let kit: Kit
     let colors: HostColors
@@ -409,7 +375,6 @@ private func typedText(_ text: String, colors: HostColors, pending: String = "")
         + Text("\u{200A}|").foregroundColor(colors.caret).fontWeight(.light)
 }
 
-/// A conversation, with the message being dictated.
 private struct ChatScene: View {
     let kit: Kit
     let dark: Bool
@@ -471,7 +436,6 @@ private struct ChatScene: View {
     }
 }
 
-/// An email being written by voice.
 private struct MailScene: View {
     let kit: Kit
     let keyboard: UIImage
@@ -512,7 +476,6 @@ private struct MailScene: View {
     }
 }
 
-/// A note filling in while the voice is still going.
 private struct NoteScene: View {
     let kit: Kit
     let keyboard: UIImage

@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Renders the App Store screenshots into docs/app-store-screenshots:
-# six at 1320 × 2868 px (iPhone 6.9") and six at 2064 × 2752 px (iPad 13").
-#
-# The keyboard in them is the real one. Its images come from the keyboard's
-# layout test, which this script runs first.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

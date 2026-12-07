@@ -2,13 +2,9 @@ import AVFoundation
 import Testing
 import UIKit
 
-// Dictation inside the keyboard, without switching to the app. The
-// microphone is a test double; everything after it is the production code.
 @Suite(.serialized)
 @MainActor
 struct KeyboardLocalDictationTests {
-    // MARK: Recording file
-
     @Test func capturedSamplesBecomeAPlayableClipWithALevel() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("writer-\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -30,8 +26,6 @@ struct KeyboardLocalDictationTests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("writer-\(UUID().uuidString).m4a")
         #expect(throws: (any Error).self) { try KeyboardClipWriter(url: url, sampleRate: 0) }
     }
-
-    // MARK: Shared session and clips
 
     @Test func theSessionIsSharedThroughTheAppGroupKeychain() {
         let group = AppConstants.appGroup
@@ -69,13 +63,11 @@ struct KeyboardLocalDictationTests {
         let uploading = try add(state: .uploading, updatedAt: now)
         let failed = try add(state: .failed, updatedAt: now)
         let silent = try add(state: .uploading, updatedAt: now.addingTimeInterval(-KeyboardClipInbox.staleAfter - 1))
-        // A folder without a record is a leftover.
         let leftover = inbox.directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
 
         #expect(Set(inbox.abandoned(at: now).map(\.requestID)) == [failed, silent])
         #expect(inbox.clips().count == 3)
-        // Listing is read-only; the app's sweep removes the leftover.
         #expect(FileManager.default.fileExists(atPath: leftover.path))
         inbox.sweep(at: now)
         #expect(!FileManager.default.fileExists(atPath: leftover.path))
@@ -95,7 +87,6 @@ struct KeyboardLocalDictationTests {
         let id = try Self.addClip(to: inbox)
         let audio = inbox.audioURL(for: id)
 
-        // The device is locked, the disk is busy: the read fails this once.
         inbox.read = { _ in throw CocoaError(.fileReadNoPermission) }
         #expect(inbox.clips().isEmpty)
         #expect(inbox.clip(id) == nil)
@@ -142,15 +133,10 @@ struct KeyboardLocalDictationTests {
             if audio { try Data([7, 8, 9]).write(to: folder.appendingPathComponent("audio.m4a")) }
             return id
         }
-        // Ended after the audio was moved in, some minutes ago.
         let interrupted = try stage(updatedAt: now.addingTimeInterval(-KeyboardClipInbox.staleAfter - 1), audio: true)
-        // Another keyboard is saving this one right now.
         let inProgress = try stage(updatedAt: now, audio: true)
-        // Ended before the audio arrived: there is nothing to keep.
         let empty = try stage(updatedAt: now.addingTimeInterval(-KeyboardClipInbox.staleAfter - 1), audio: false)
 
-        // Saving the next clip neither loses the interrupted one nor disturbs
-        // the one in progress.
         let next = try Self.addClip(to: inbox, at: now)
         #expect(Set(inbox.clips().map(\.requestID)) == [interrupted, next])
         #expect(try Data(contentsOf: inbox.audioURL(for: interrupted)) == Data([7, 8, 9]))
@@ -158,7 +144,6 @@ struct KeyboardLocalDictationTests {
         #expect(files.fileExists(atPath: staging.appendingPathComponent(inProgress.uuidString).appendingPathComponent("audio.m4a").path))
         #expect(!files.fileExists(atPath: staging.appendingPathComponent(empty.uuidString).path))
 
-        // Once it has gone quiet, the app's sweep brings the other one in too.
         inbox.sweep(at: now.addingTimeInterval(KeyboardClipInbox.staleAfter + 1))
         #expect(Set(inbox.clips().map(\.requestID)) == [interrupted, inProgress, next])
     }
@@ -169,10 +154,8 @@ struct KeyboardLocalDictationTests {
         let staging = inbox.directory.deletingLastPathComponent()
             .appendingPathComponent(inbox.directory.lastPathComponent + ".staging", isDirectory: true)
         func excluded(_ url: URL) throws -> Bool? {
-            // A fresh URL: resource values are cached on the instance.
             try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
         }
-        // Folders from a version that did not set the flag.
         try FileManager.default.createDirectory(at: inbox.directory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         #expect(try excluded(inbox.directory) == false)
@@ -181,7 +164,6 @@ struct KeyboardLocalDictationTests {
         #expect(try excluded(inbox.directory) == true)
         #expect(try excluded(staging) == true)
 
-        // And a keyboard that has never run the app's sweep sets it by saving.
         let fresh = Self.temporaryInbox()
         defer { fresh.removeAll() }
         _ = try Self.addClip(to: fresh)
@@ -192,8 +174,6 @@ struct KeyboardLocalDictationTests {
         var inbox = Self.temporaryInbox()
         defer { inbox.removeAll() }
         let sweeper = inbox
-        // The app sweeps after the keyboard made the clip's folder and before
-        // it wrote the record.
         inbox.writeRecord = { data, url in
             sweeper.sweep()
             try data.write(to: url, options: .atomic)
@@ -245,10 +225,8 @@ struct KeyboardLocalDictationTests {
                 state: .uploading, updatedAt: Date()
             ))
         }
-        // The recording is still where the keyboard can upload it from.
         #expect(try Data(contentsOf: audio) == Data([4, 5, 6]))
         #expect(!FileManager.default.fileExists(atPath: inbox.audioURL(for: id).path))
-        // Recordings saved earlier are kept, and the next sweep tries again.
         inbox.sweep()
         #expect(inbox.clips().map(\.requestID) == [kept])
     }
@@ -263,21 +241,16 @@ struct KeyboardLocalDictationTests {
         var writes = 0
         KeyboardCredentialStore.owner = "user-1"
 
-        // The app refreshes the profile: nothing changed, nothing is written.
         KeyboardCredentialStore.share(first, stored: { kept }, save: { _ in writes += 1; return true })
         #expect(writes == 0)
-        // A renewed token is written while the keyboard can still see whose
-        // session it is; a result arriving at that moment is kept.
         KeyboardCredentialStore.share(renewed, stored: { kept }, save: {
             #expect(KeyboardCredentialStore.owner == "user-1")
             kept = $0
             return true
         })
         #expect(kept == renewed)
-        // The Keychain refuses the write: the account keeps the session it had.
         KeyboardCredentialStore.share(first, stored: { kept }, save: { _ in false })
         #expect(KeyboardCredentialStore.owner == "user-1")
-        // Another account is nobody's until its own session is stored.
         KeyboardCredentialStore.share(KeyboardCredential(token: "token-3", userID: "user-2"), stored: { kept }, save: { _ in
             #expect(KeyboardCredentialStore.owner == nil)
             return false
@@ -295,18 +268,14 @@ struct KeyboardLocalDictationTests {
         }
         let credential = KeyboardCredential(token: "token-1", userID: "user-1")
         KeyboardCredentialStore.share(credential)
-        // The simulator's test host may have no shared Keychain group; then
-        // nothing is shared at all, which is the safe outcome.
         guard KeyboardCredentialStore.load() == credential else {
             #expect(KeyboardCredentialStore.current() == nil)
             return
         }
         #expect(KeyboardCredentialStore.current() == credential)
-        // The app signed out but the Keychain refused to delete the item.
         KeyboardCredentialStore.owner = nil
         #expect(KeyboardCredentialStore.load() == credential)
         #expect(KeyboardCredentialStore.current() == nil)
-        // The app signed in as someone else but the Keychain refused the write.
         KeyboardCredentialStore.owner = "user-2"
         #expect(KeyboardCredentialStore.current() == nil)
         KeyboardCredentialStore.withdraw()
@@ -321,8 +290,6 @@ struct KeyboardLocalDictationTests {
         inbox.removeAll()
         #expect(!FileManager.default.fileExists(atPath: inbox.audioURL(for: id).path))
     }
-
-    // MARK: Record, transcribe, hand back
 
     @Test func aClipIsRecordedTranscribedAndPublished() async throws {
         let fixture = Fixture()
@@ -347,7 +314,6 @@ struct KeyboardLocalDictationTests {
         #expect(fixture.published.map(\.text) == ["Corrected hello"])
         #expect(fixture.published.first?.id == "transcript-1")
         #expect(fixture.balances == ["5 credits"])
-        // The transcript arrived, so nothing is left for the app to retry.
         #expect(fixture.inbox.clips().isEmpty)
     }
 
@@ -361,7 +327,6 @@ struct KeyboardLocalDictationTests {
             fixture.capture.speak(seconds: 1)
             dictation.finish()
             try await waitUntil { !fixture.uploads.isEmpty }
-            // The app signs out, or into another account, while the request is out.
             fixture.credential = next
             fixture.holdsResponse = false
             try await waitUntil { !fixture.outcomes.isEmpty }
@@ -369,11 +334,7 @@ struct KeyboardLocalDictationTests {
             #expect(fixture.uploads.first?.credential.userID == "user-1")
             #expect(fixture.published.isEmpty)
             #expect(fixture.balances.isEmpty)
-            // Nothing is typed into the field either.
             #expect(fixture.outcomes == [.discarded])
-            // The saved clip stays the first account's, for the app to remove
-            // on a sign-out or to offer that account again after a session
-            // that only expired. It is never listed for another account.
             #expect(fixture.inbox.clips().map(\.userID) == ["user-1"])
             #expect(fixture.inbox.clips().map(\.state) == [.failed])
         }
@@ -382,7 +343,6 @@ struct KeyboardLocalDictationTests {
     @Test func aResultWrittenAsTheAccountChangesIsTakenBack() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
-        // The app switches accounts in the instant the result is written.
         fixture.onPublish = { fixture.credential = KeyboardCredential(token: "token-b", userID: "user-2") }
         let dictation = fixture.makeDictation()
         #expect(dictation.start())
@@ -409,8 +369,6 @@ struct KeyboardLocalDictationTests {
             saved.forEach { defaults.set($0.value, forKey: $0.key) }
         }
         SharedTranscriptStore.clear()
-        // The app is on B by the time the keyboard writes A's result, and the
-        // keyboard is ended before it can take the result back.
         SharedTranscriptStore.use(owner: "user-2")
         SharedTranscriptStore.latest = TranscriptSnapshot(id: "b-1", text: "B's own", createdAt: Date(), chargeText: nil)
         SharedAccountStore.balanceText = "7 credits"
@@ -421,7 +379,6 @@ struct KeyboardLocalDictationTests {
         #expect(SharedTranscriptStore.latest.id == "b-1")
         #expect(SharedTranscriptStore.history.map(\.id) == ["b-1"])
         #expect(SharedAccountStore.balanceText == "7 credits")
-        // The app's next refresh removes what was left for A.
         #expect(SharedTranscriptStore.history(for: "user-1").map(\.id) == ["a-1"])
         SharedTranscriptStore.use(owner: "user-2")
         #expect(SharedTranscriptStore.history(for: "user-1").isEmpty)
@@ -438,7 +395,6 @@ struct KeyboardLocalDictationTests {
         fixture.capture.speak(seconds: 1)
         dictation.finish()
         try await waitUntil { !fixture.uploads.isEmpty }
-        // The Keychain refuses the read; the app is still on the same account.
         fixture.credentialIsReadable = false
         fixture.holdsResponse = false
         try await waitUntil { !fixture.outcomes.isEmpty }
@@ -517,7 +473,6 @@ struct KeyboardLocalDictationTests {
         #expect(dictation.start())
         #expect(fixture.outcomes == [.captureUnavailable])
         #expect(dictation.phase == .idle)
-        // The failure can pass, as when a call ends, so the next tap tries again.
         #expect(dictation.isAvailable)
         fixture.capture.startResult = .started(sampleRate: 16_000)
         #expect(dictation.start())
@@ -548,8 +503,6 @@ struct KeyboardLocalDictationTests {
         dictation.finish()
         #expect(dictation.phase == .starting)
         fixture.capture.onEvent?(.started(sampleRate: 16_000))
-        // Nothing was said in that instant, so there is nothing to send,
-        // and the keyboard says why nothing was typed.
         #expect(fixture.outcomes == [.tooShort])
         #expect(fixture.capture.stopCount == 1)
     }
@@ -571,14 +524,12 @@ struct KeyboardLocalDictationTests {
         fixture.capture.speak(seconds: 1)
         refuses = true
         fixture.capture.speak(seconds: 1)
-        // It does not go on looking as if it were recording.
         #expect(dictation.phase == .transcribing)
         #expect(fixture.capture.cancelCount == 1)
         try await waitUntil { !fixture.outcomes.isEmpty }
         #expect(fixture.outcomes == [.transcript("Corrected hello", as: "user-1")])
         #expect(abs((fixture.uploads.first?.duration ?? 0) - 1) < 0.001)
 
-        // Nothing could be saved at all: the user is told, nothing is sent.
         #expect(dictation.start())
         fixture.capture.speak(seconds: 1)
         #expect(fixture.outcomes.last == .failed("Couldn't save the recording — try again"))
@@ -630,8 +581,6 @@ struct KeyboardLocalDictationTests {
         dictation.cancel()
     }
 
-    // MARK: A keyboard that iOS ends
-
     @Test func whatWasSaidBeforeIOSEndedTheKeyboardIsOfferedInHistory() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
@@ -639,11 +588,9 @@ struct KeyboardLocalDictationTests {
         #expect(dictation?.start() == true)
         fixture.capture.speak(seconds: 2)
         let id = try #require(fixture.inbox.journalIDs().first)
-        // iOS ends the keyboard: no stop, no disappearance, nothing sent.
         dictation = nil
         #expect(fixture.uploads.isEmpty)
 
-        // While it may still be recording, the app leaves it alone.
         fixture.inbox.recoverJournals(at: Date().addingTimeInterval(5))
         #expect(fixture.inbox.clips().isEmpty)
         fixture.inbox.recoverJournals(at: Date().addingTimeInterval(KeyboardClipInbox.journalQuietAfter + 1))
@@ -660,19 +607,16 @@ struct KeyboardLocalDictationTests {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
         let dictation = fixture.makeDictation()
-        // Sent.
         #expect(dictation.start())
         fixture.capture.speak(seconds: 1)
         #expect(fixture.inbox.journalIDs().count == 1)
         dictation.finish()
         try await waitUntil { !fixture.outcomes.isEmpty }
         #expect(fixture.inbox.journalIDs().isEmpty)
-        // Cancelled.
         #expect(dictation.start())
         fixture.capture.speak(seconds: 1)
         dictation.cancel()
         #expect(fixture.inbox.journalIDs().isEmpty)
-        // Too short.
         #expect(dictation.start())
         fixture.capture.speak(seconds: 0.1)
         dictation.finish()
@@ -682,8 +626,6 @@ struct KeyboardLocalDictationTests {
     }
 
     @Test func aRecordingStillWaitingForItsTranscriptIsNotTakenForAbandoned() async throws {
-        // The inbox refuses the clip, so only the copy kept while recording
-        // remains; the keyboard keeps it fresh while it waits.
         let fixture = Fixture()
         defer { fixture.cleanUp() }
         fixture.holdsResponse = true
@@ -704,7 +646,6 @@ struct KeyboardLocalDictationTests {
         fixture.inbox.touchJournal(fixture.uploads[0].requestID, at: Date())
         fixture.inbox.recoverJournals(at: Date().addingTimeInterval(KeyboardClipInbox.journalQuietAfter - 1))
         #expect(fixture.inbox.journalIDs().count == 1)
-        // The transcript arrives: the copy goes.
         fixture.holdsResponse = false
         try await waitUntil { !fixture.outcomes.isEmpty }
         #expect(fixture.inbox.journalIDs().isEmpty)
@@ -721,7 +662,6 @@ struct KeyboardLocalDictationTests {
             requestID: id, userID: "user-1", duration: 1, createdAt: now,
             context: DictationContext(languages: ["en"]), state: .uploading, updatedAt: now))
         #expect(inbox.abandoned(at: now.addingTimeInterval(10)).isEmpty)
-        // The clock went back an hour after the keyboard was ended.
         #expect(inbox.abandoned(at: now.addingTimeInterval(-3600)).map(\.requestID) == [id])
     }
 
@@ -738,7 +678,6 @@ struct KeyboardLocalDictationTests {
         fixture.capture.speak(seconds: 1)
         dictation.finish()
         try await waitUntil { fixture.uploads.count == 1 }
-        // Not right after letting go.
         #expect(!dictation.canStopWaiting)
         dictation.stopWaiting()
         #expect(dictation.phase == .transcribing)
@@ -747,10 +686,8 @@ struct KeyboardLocalDictationTests {
         dictation.stopWaiting()
         #expect(dictation.phase == .idle)
         #expect(fixture.outcomes == [.failed("Stopped waiting — the text or the recording will be in History")])
-        // The keyboard can record again at once.
         #expect(dictation.start())
         dictation.cancel()
-        // The first request finishes on its own and its text reaches History.
         fixture.holdsResponse = false
         try await waitUntil { fixture.published.count == 1 }
         #expect(fixture.outcomes.count == 1)
@@ -777,7 +714,6 @@ struct KeyboardLocalDictationTests {
     }
 
     @Test func aClipTheInboxRefusedIsSavedOnceItsUploadFails() async throws {
-        // The inbox cannot be created while a file sits where its folder goes.
         let blocker = FileManager.default.temporaryDirectory.appendingPathComponent("blocked-\(UUID().uuidString)")
         try Data().write(to: blocker)
         defer { try? FileManager.default.removeItem(at: blocker) }
@@ -798,7 +734,6 @@ struct KeyboardLocalDictationTests {
         dictation.finish()
         try await waitUntil { fixture.uploads.count == 1 }
         #expect(inbox.clips().isEmpty)
-        // The request may have been charged before the connection was lost.
         try FileManager.default.removeItem(at: blocker)
         fixture.holdsResponse = false
         try await waitUntil { !fixture.outcomes.isEmpty }
@@ -824,7 +759,6 @@ struct KeyboardLocalDictationTests {
         #expect(dictation.start())
         let live = try #require(fixture.liveTransports.first)
         fixture.capture.speak(seconds: 1.99)
-        // The chunk that reaches the limit, then two the microphone had on their way.
         for _ in 0..<3 { fixture.capture.speak(seconds: 0.032) }
         #expect(fixture.capture.stopCount == 1)
         fixture.capture.onEvent?(.stopped)
@@ -838,7 +772,6 @@ struct KeyboardLocalDictationTests {
     }
 
     @Test func aClipStopsBeingRecordedAndIsNeverSentOnceItsAccountHasLeft() async throws {
-        // Upload mode: signing out while the microphone is open.
         let fixture = Fixture()
         defer { fixture.cleanUp() }
         let dictation = fixture.makeDictation()
@@ -855,7 +788,6 @@ struct KeyboardLocalDictationTests {
         #expect(fixture.published.isEmpty)
         #expect(fixture.inbox.clips().isEmpty)
 
-        // Live mode: nothing more is streamed and the session is cancelled, not committed.
         let live = Fixture()
         defer { live.cleanUp() }
         live.liveModel = "gpt-live-transcribe"
@@ -873,7 +805,6 @@ struct KeyboardLocalDictationTests {
         #expect(live.uploads.isEmpty)
         #expect(live.outcomes == [.discarded])
 
-        // Signing out between the last sample and the stop.
         let late = Fixture()
         defer { late.cleanUp() }
         let stopping = late.makeDictation()
@@ -897,8 +828,6 @@ struct KeyboardLocalDictationTests {
         try await waitUntil { !fixture.outcomes.isEmpty }
         #expect(fixture.published.map(\.text) == ["Corrected hello"])
     }
-
-    // MARK: The actual keyboard
 
     @Test func holdingTheMicAndLettingGoTypesWithoutOpeningTheApp() async throws {
         try await withKeyboard { controller, fixture in
@@ -975,7 +904,6 @@ struct KeyboardLocalDictationTests {
                     action.sendActions(for: .touchUpInside)
                     try await waitUntil { fixture.sendPartial != nil }
                 }
-                // The app signs into another account while the clip is out.
                 fixture.credential = KeyboardCredential(token: "token-b", userID: "user-2")
                 if live {
                     let transport = try #require(fixture.liveTransports.first).transport
@@ -988,7 +916,6 @@ struct KeyboardLocalDictationTests {
                     #expect((preview.text ?? "").isEmpty)
                     try await Task.sleep(for: .milliseconds(5))
                 }
-                // The upload's answer for A arrives last and is not typed either.
                 guard !live else { return }
                 fixture.holdsResponse = false
                 try await waitUntil { fixture.isSettled }
@@ -1007,8 +934,6 @@ struct KeyboardLocalDictationTests {
             fixture.capture.speak(seconds: 1)
             action.sendActions(for: .touchUpInside)
             try await waitUntil { fixture.account == "user-2" && action.accessibilityLabel == "Tap to speak" }
-            // The result passed every check as the first account and was
-            // written for it; the field now belongs to the second.
             #expect(fixture.published.map(\.text) == ["Corrected hello"])
             #expect(fixture.retracted.isEmpty)
             #expect(controller.proxy.documentText == "")
@@ -1029,7 +954,6 @@ struct KeyboardLocalDictationTests {
             try await waitUntil { !fixture.outcomes.isEmpty || !fixture.published.isEmpty }
             try await waitUntil { action.accessibilityLabel == "Tap to speak" }
             #expect(fixture.published.map(\.text) == ["Corrected hello"])
-            // Nothing heard after the move is typed into the other field.
             #expect(controller.proxy.documentText.isEmpty)
         }
     }
@@ -1046,7 +970,6 @@ struct KeyboardLocalDictationTests {
             fixture.partials = ["hel", "hello wor", "hello there"]
             action.sendActions(for: .touchUpInside)
             try await waitUntil { controller.proxy.documentText == "Dear Ana, hello there" }
-            // Only the part that changed was retyped, and nothing sits above the keys.
             #expect(controller.proxy.deleteCount == 3)
             #expect(preview.isHidden)
             fixture.holdsResponse = false
@@ -1072,7 +995,6 @@ struct KeyboardLocalDictationTests {
     }
 
     @Test func aQuietMicrophoneStillDrawsSpeechAtFullHeight() {
-        // Unprocessed capture: speech around -40 dBFS in a room near -70.
         var meter = RecordingAudioLevelAutoRange()
         var room: [Double] = [], speech: [Double] = []
         for _ in 0..<30 { room.append(meter.measure(averageDB: -70, peakDB: -59, duration: 0.032).level) }
@@ -1085,7 +1007,6 @@ struct KeyboardLocalDictationTests {
         #expect(speech.suffix(30).max() ?? 0 > 0.8)
         #expect(speech.suffix(30).min() ?? 1 < 0.6)
 
-        // The same speech 20 dB louder draws the same way.
         var louder = RecordingAudioLevelAutoRange()
         var loudSpeech: [Double] = []
         for step in 0..<90 {
@@ -1124,15 +1045,12 @@ struct KeyboardLocalDictationTests {
             action.sendActions(for: .touchDown)
             action.sendActions(for: .touchUpInside)
             #expect(fixture.capture.startCount == 0)
-            // Back from the app with the microphone allowed.
             fixture.microphoneGranted = true
             controller.textDidChange(nil)
             #expect(link.isHidden)
             #expect(!action.isHidden && action.isEnabled)
         }
     }
-
-    // MARK: Live transcription
 
     @Test func resampling16kHzTo24kHzProduces100msFrames() throws {
         for (rate, chunkSamples) in [(16_000.0, 512), (24_000.0, 512), (48_000.0, 1_024)] {
@@ -1203,7 +1121,6 @@ struct KeyboardLocalDictationTests {
             try await waitUntil { live.transport.sentFrames.count >= 9 }
             #expect(live.transport.sentFrames.allSatisfy { $0.count == LiveTranscriptionProtocol.frameBytes })
 
-            // Partials appear straight in the field while still recording.
             live.transport.deliver(#"{"type":"partial","text":"Hello"}"#)
             try await waitUntil { controller.proxy.documentText == "Dear Ana, Hello" }
             live.transport.deliver(#"{"type":"partial","text":"Hello wor"}"#)
@@ -1289,7 +1206,6 @@ struct KeyboardLocalDictationTests {
         try await waitUntil { fixture.outcomes.count == 1 }
         #expect(fixture.uploads.first?.requestID == first.requestID)
 
-        // Second clip skips opening a live WebSocket and uploads directly.
         #expect(dictation.start())
         #expect(fixture.liveTransports.count == 1)
         fixture.capture.speak(seconds: 1)
@@ -1329,7 +1245,6 @@ struct KeyboardLocalDictationTests {
         fixture.capture.speak(seconds: 0.5)
         dictation.finish()
         #expect(dictation.phase == .transcribing)
-        // Samples arriving during the stop tail are included before commit.
         fixture.capture.speak(seconds: 0.2)
         try await waitUntil { live.transport.sentTexts.count == 2 }
         #expect(live.transport.sentTexts.last == #"{"type":"commit","audio_seconds":0.70}"#)
@@ -1340,7 +1255,6 @@ struct KeyboardLocalDictationTests {
         try await waitUntil { !fixture.outcomes.isEmpty }
         #expect(fixture.outcomes == [.transcript("Corrected Tail works.", as: "user-1")])
 
-        // Cancelling a recording sends cancel and uploads nothing.
         #expect(dictation.start())
         let cancelled = try #require(fixture.liveTransports.last)
         try await waitUntil { !cancelled.transport.sentTexts.isEmpty }
@@ -1370,8 +1284,6 @@ struct KeyboardLocalDictationTests {
     }
 
     @Test func liveTextStaysWhenAPaidClipFailsAndGoesOnNoSpeechOrDiscard() async throws {
-        // 1. Live failure (socket drops + fallback upload fails) keeps the typed
-        // draft: its audio was heard and is charged.
         try await withKeyboard { controller, fixture in
             fixture.liveModel = "gpt-live-transcribe"
             fixture.partials = []
@@ -1395,7 +1307,6 @@ struct KeyboardLocalDictationTests {
             #expect(fixture.inbox.abandoned().first?.requestID == live.requestID)
         }
 
-        // 2. Live no_speech removes typed draft and does not upload or save to History.
         try await withKeyboard { controller, fixture in
             fixture.liveModel = "gpt-live-transcribe"
             controller.holdToTalkThreshold = 0
@@ -1419,7 +1330,6 @@ struct KeyboardLocalDictationTests {
             #expect(fixture.inbox.clips().isEmpty)
         }
 
-        // 3. Discarded short clip removes typed draft and sends cancel.
         try await withKeyboard { controller, fixture in
             fixture.liveModel = "gpt-live-transcribe"
             controller.holdToTalkThreshold = 0
@@ -1440,7 +1350,6 @@ struct KeyboardLocalDictationTests {
             #expect(fixture.uploads.isEmpty)
         }
 
-        // 4. Streaming-mode failure also removes typed draft, unless the user edited it.
         try await withKeyboard { controller, fixture in
             fixture.holdsResponse = true
             fixture.partials = ["partial stream"]
@@ -1457,7 +1366,6 @@ struct KeyboardLocalDictationTests {
             try await waitUntil { action.accessibilityLabel == "Tap to speak" }
             #expect(controller.proxy.documentText == "Note: ")
 
-            // If the user edited the field before failure, leave their edit alone.
             fixture.holdsResponse = true
             action.sendActions(for: .touchDown)
             fixture.capture.speak(seconds: 1)
@@ -1488,14 +1396,12 @@ struct KeyboardLocalDictationTests {
             try await waitUntil { controller.proxy.documentText == "Note: account A secret" }
             action.sendActions(for: .touchUpInside)
 
-            // Account switches to B while live transcription fails and falls back.
             fixture.credential = KeyboardCredential(token: "token-b", userID: "user-2")
             fixture.inbox.removeAll()
             live.transport.fail(URLError(.networkConnectionLost))
             fixture.holdsResponse = false
             try await waitUntil { action.accessibilityLabel == "Tap to speak" }
 
-            // Account A's live draft is removed and no error banner leaks to Account B.
             #expect(controller.proxy.documentText == "Note: ")
             #expect(helper.isHidden)
             #expect(fixture.inbox.clips().isEmpty)
@@ -1511,7 +1417,6 @@ struct KeyboardLocalDictationTests {
         #expect(dictation.start())
         #expect(dictation.phase == .starting)
 
-        // Account signs out before the microphone emits `.started`.
         fixture.credential = nil
         fixture.capture.onEvent?(.started(sampleRate: 16_000))
 
@@ -1537,7 +1442,6 @@ struct KeyboardLocalDictationTests {
             try await waitUntil { controller.proxy.documentText == "Note: private draft" }
             action.sendActions(for: .touchUpInside)
 
-            // Wait past stopWaitingAfter, switch account, then tap Stop Waiting.
             try await Task.sleep(for: .milliseconds(50))
             fixture.credential = KeyboardCredential(token: "token-b", userID: "user-2")
             controller.textDidChange(nil)
@@ -1549,8 +1453,6 @@ struct KeyboardLocalDictationTests {
             #expect(helper.isHidden)
         }
     }
-
-    // MARK: Helpers
 
     @MainActor
     final class FakeCapture: KeyboardVoiceCapturing {
@@ -1565,8 +1467,6 @@ struct KeyboardLocalDictationTests {
             if let startResult { onEvent?(startResult) }
         }
 
-        /// Keeps the microphone delivering after it was asked to stop, as a
-        /// real one does for a moment.
         var holdsStop = false
 
         func stop() {
@@ -1589,12 +1489,7 @@ struct KeyboardLocalDictationTests {
         let inbox = KeyboardLocalDictationTests.temporaryInbox()
         let host = UIView()
         var credential: KeyboardCredential? = KeyboardCredential(token: "token", userID: "user-1")
-        /// The account the app is on. Follows `credential` unless the Keychain
-        /// is made unreadable on its own with `credentialIsReadable`.
         var account: String? { credential?.userID }
-        /// Moves the app to this account right after the keyboard has made
-        /// its last check on a result it wrote: the app is another process
-        /// and can change account between that check and the typing.
         var accountAfterTheResultWasChecked: KeyboardCredential?
         private var isCheckingAPublishedResult = false
 
@@ -1617,7 +1512,6 @@ struct KeyboardLocalDictationTests {
         var liveResultTimeout: Duration = .seconds(15)
         var stopTail: TimeInterval = 0
         var stopWaitingAfter: TimeInterval = 8
-        /// Delivers more heard text while `holdsResponse` keeps the request open.
         private(set) var sendPartial: (@MainActor @Sendable (String) -> Void)?
         private(set) var uploads: [KeyboardLocalDictation.Upload] = []
         private(set) var liveTransports: [(token: String, requestID: UUID, transport: FakeKeyboardLiveTransport)] = []
@@ -1628,12 +1522,9 @@ struct KeyboardLocalDictationTests {
         var onPublish: (() -> Void)?
         var outcomes: [KeyboardLocalDictation.Outcome] = []
         private var openRequests = 0
-        /// Every request has answered and its result has been handed back.
         var isSettled: Bool { !uploads.isEmpty && openRequests == 0 }
 
         var environment: KeyboardLocalDictation.Environment {
-            // An upload outlives its keyboard, and so can outlive the test that
-            // started it: these closures must not assume the fixture is alive.
             KeyboardLocalDictation.Environment(
                 microphoneGranted: { [weak self] in self?.microphoneGranted ?? false },
                 credential: { [weak self] in self?.credentialIsReadable == true ? self?.credential : nil },
@@ -1641,9 +1532,7 @@ struct KeyboardLocalDictationTests {
                 context: { _ in DictationContext(languages: ["en"]) },
                 transcribe: { [weak self] upload, onPartial in
                     guard let fallback = self?.begin(upload, onPartial: onPartial) else { throw CancellationError() }
-                    // Counted down after the caller has resumed with the result.
                     defer { Task { @MainActor [weak self] in self?.openRequests -= 1 } }
-                    // Holds no reference across the wait, so the fixture can go away.
                     while self?.holdsResponse == true { try await Task.sleep(for: .milliseconds(5)) }
                     return try (self?.result ?? fallback).get()
                 },

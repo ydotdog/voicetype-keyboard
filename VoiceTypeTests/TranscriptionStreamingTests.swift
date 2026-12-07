@@ -2,12 +2,9 @@ import Foundation
 import Testing
 @testable import VoiceType
 
-// Every request goes to an in-process URLProtocol stub; nothing reaches the network.
 @Suite(.serialized)
 @MainActor
 struct TranscriptionStreamingTests {
-    // MARK: Event parser
-
     @Test func parserNamesEventsAndJoinsDataLines() {
         var parser = ServerSentEventParser()
         let events = parser.push(contentsOf: Data("event: delta\ndata: {\"delta\":\"Hi\"}\n\ndata: first\ndata: second\n\n".utf8))
@@ -17,8 +14,6 @@ struct TranscriptionStreamingTests {
     @Test func parserHandlesLineEndingsSplitAcrossChunks() {
         var parser = ServerSentEventParser()
         var events = parser.push(contentsOf: Data("event: delta\r".utf8))
-        // The LF that completes a CRLF arrives in the next chunk and must not
-        // read as a blank line, which would end the event and drop its name.
         events += parser.push(contentsOf: Data("\ndata: 1\r\n\r".utf8))
         events += parser.push(contentsOf: Data("\nevent: done\rdata: 2\r\r".utf8))
         #expect(events == [.init(name: "delta", data: "1"), .init(name: "done", data: "2")])
@@ -42,8 +37,6 @@ struct TranscriptionStreamingTests {
         let events = Array("data: 你好 👋\n\n".utf8).compactMap { parser.push($0) }
         #expect(events == [.init(name: "message", data: "你好 👋")])
     }
-
-    // MARK: Streaming client
 
     @Test func streamReportsHeardTextInOrderAndReturnsTheFinalTranscript() async throws {
         let stub = try StreamStub()
@@ -110,7 +103,6 @@ struct TranscriptionStreamingTests {
         ], for: stub.requestID)
         let response = try await stub.transcribe()
         #expect(response.transcript == "Hello world.")
-        // The stub files requests under their Idempotency-Key.
         let requests = StubTransport.shared.requests(for: stub.requestID)
         #expect(requests.count == 2)
         #expect(requests.first?.body.contains("name=\"stream\"") == true)
@@ -142,7 +134,6 @@ struct TranscriptionStreamingTests {
         #expect(catalog.streamsPartialText(for: ""))
         #expect(catalog.streamsPartialText(for: "gpt-transcribe"))
         #expect(!catalog.streamsPartialText(for: "whisper-1"))
-        // A model this catalog predates: ask, and the service decides.
         #expect(catalog.streamsPartialText(for: "gpt-next-transcribe"))
         let whisperDefault = TranscriptionModelCatalog(defaultModel: "whisper-1", defaultModelName: "Whisper",
                                                        models: catalog.models)
@@ -183,7 +174,6 @@ struct TranscriptionStreamingTests {
     @Test func streamThatEndsWithoutAResultIsAnInvalidResponse() async throws {
         let stub = try StreamStub()
         defer { stub.cleanUp() }
-        // A proxy that cuts the body cleanly, mid-event.
         StubTransport.shared.expect([.init(chunks: [
             event("delta", #"{"delta":"Hel"}"#),
             Data("event: done\ndata: {\"id\":".utf8),
@@ -219,8 +209,6 @@ struct TranscriptionStreamingTests {
         #expect(StubTransport.shared.requests(for: stub.requestID).count == 1)
     }
 
-    // MARK: Helpers
-
     private func event(_ name: String, _ json: String) -> Data {
         Data("event: \(name)\ndata: \(json)\n\n".utf8)
     }
@@ -243,7 +231,6 @@ struct TranscriptionStreamingTests {
     }
 }
 
-/// One request's audio file, URL session and heard text.
 @MainActor
 private final class StreamStub {
     static let audio = "inert streaming test audio"
@@ -280,8 +267,6 @@ private final class HeardText {
     var updates: [String] = []
 }
 
-/// Canned replies, in order, for each Idempotency-Key. URLSession runs the
-/// protocol on its own threads, so access is locked.
 private final class StubTransport: @unchecked Sendable {
     struct Reply: Sendable {
         var status = 200
@@ -342,8 +327,6 @@ private final class StubURLProtocol: URLProtocol {
         client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         for chunk in reply.chunks { client.urlProtocol(self, didLoad: chunk) }
         if let failure = reply.failure {
-            // A connection drops after the bytes before it were read. A failure
-            // sent with them can overtake them on the way to the reader.
             nonisolated(unsafe) let loading = self
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
                 loading.client?.urlProtocol(loading, didFailWithError: failure)
@@ -355,7 +338,6 @@ private final class StubURLProtocol: URLProtocol {
 
     override func stopLoading() {}
 
-    /// URLSession hands a protocol the body as a stream.
     private static func body(of request: URLRequest) -> Data {
         if let body = request.httpBody { return body }
         guard let stream = request.httpBodyStream else { return Data() }

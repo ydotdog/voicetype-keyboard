@@ -73,7 +73,7 @@ def verify(args) -> None:
     check("main" not in sys.modules, "Backend was imported before QA isolation.")
     sys.path.insert(0, "/app")
     backend = importlib.import_module("main")
-    logging.disable(logging.CRITICAL)  # Avoid raw upstream error bodies/credentials in QA output.
+    logging.disable(logging.CRITICAL)
     source_hash = hashlib.sha256(Path(backend.__file__).read_bytes()).hexdigest()
     check(source_hash == args.expected_backend_sha256, "Final image backend hash mismatch.")
     check(backend.is_postgres() and backend.DATABASE_URL == database_url, "Backend escaped QA database isolation.")
@@ -90,8 +90,6 @@ def verify(args) -> None:
     else:
         raise VerificationFailure("Decoder accepted a remote playlist.")
 
-    # Two near-limit PCM uploads exercise the 600-second boundary and peak
-    # decode work without sending that long test data to the provider.
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setnchannels(1)
@@ -142,8 +140,6 @@ def verify(args) -> None:
     with TestClient(backend.app) as client, ThreadPoolExecutor(max_workers=2) as pool:
         user_id, headers = sign_in(client, "load")
         fund(client, headers)
-        # Exercise the ASGI receive boundary with a missing Content-Length.
-        # Lowering the limit is confined to this QA process, before load starts.
         import httpx
         original_limit = backend.MAX_AUDIO_BYTES
         chunks = []
@@ -245,7 +241,6 @@ def verify(args) -> None:
     print("PASS resource bounds " + json.dumps({"container_memory_max_bytes": cgroup_number("memory.max"),
         "container_memory_peak_bytes": cgroup_number("memory.peak"),
         "python_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-        # Includes child process startup/fork; do not interpret as ffmpeg-only RSS.
         "child_process_max_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}))
     print(f"PASS isolated QA database {args.database_name}; backend {source_hash}")
 

@@ -11,7 +11,6 @@ struct OnboardingStateTests {
         return defaults
     }
 
-    /// A coordinator whose view of the keyboard the test controls.
     private final class World {
         var keyboard = KeyboardInstallState.notAdded
         var fullAccess: Date?
@@ -29,12 +28,9 @@ struct OnboardingStateTests {
         )
     }
 
-    // MARK: Reading the keyboard list
-
     @Test func theKeyboardListSaysWhetherVoiceTypeWasAdded() {
         let defaults = defaults()
         let id = "com.kyleqi.voicetype.keyboard"
-        // Unset, a suite still shows the device's own list, as the app's defaults do.
         defaults.set(["en_US@sw=QWERTY;hw=Automatic", "emoji@sw=Emoji"], forKey: "AppleKeyboards")
         #expect(KeyboardInstallState.current(keyboardBundleID: id, defaults: defaults) == .notAdded)
         defaults.set(["en_US@sw=QWERTY;hw=Automatic", id], forKey: "AppleKeyboards")
@@ -43,8 +39,6 @@ struct OnboardingStateTests {
         #expect(KeyboardInstallState.current(keyboardBundleID: id, defaults: defaults) == .unknown)
     }
 
-    // MARK: Which step comes next
-
     @Test func stepsComeInOrderAndEndAtTryIt() {
         var snapshot = OnboardingSnapshot(keyboard: .notAdded)
         #expect(OnboardingPlan.nextStep(in: snapshot) == .microphone)
@@ -52,7 +46,6 @@ struct OnboardingStateTests {
         #expect(OnboardingPlan.nextStep(in: snapshot) == .keyboard)
         snapshot.keyboard = .added
         #expect(OnboardingPlan.nextStep(in: snapshot) == .tryIt)
-        // A first transcript does not push the user off the last step.
         snapshot.hasDictated = true
         #expect(OnboardingPlan.nextStep(in: snapshot) == .tryIt)
     }
@@ -71,7 +64,6 @@ struct OnboardingStateTests {
 
     @Test func creditIsAskedOnlyOfAnAccountKnownToHaveNone() {
         var snapshot = OnboardingSnapshot(microphone: .granted, keyboard: .added)
-        // Balance not loaded yet: not a reason to ask for money.
         #expect(OnboardingPlan.steps(in: snapshot) == [.microphone, .keyboard, .tryIt])
         #expect(OnboardingPlan.nextStep(in: snapshot) == .tryIt)
         snapshot.hasLoadedBalance = true
@@ -80,11 +72,8 @@ struct OnboardingStateTests {
         snapshot.balanceUSDMicros = 990_000
         #expect(OnboardingPlan.nextStep(in: snapshot) == .tryIt)
         #expect(OnboardingPlan.steps(in: snapshot) == [.microphone, .keyboard, .tryIt])
-        // Once seen, the credit step keeps its place in the progress bar.
         #expect(OnboardingPlan.steps(in: snapshot, visited: [.credit]) == [.microphone, .keyboard, .credit, .tryIt])
     }
-
-    // MARK: When the guide shows
 
     @Test func aNewSignInOnAFreshDeviceStartsTheGuide() {
         let world = World()
@@ -123,7 +112,6 @@ struct OnboardingStateTests {
         #expect(onboarding.currentStep == .keyboard)
         #expect(onboarding.presentation == .firstRun)
 
-        // Quit and reopen before finishing: the guide resumes.
         let relaunched = coordinator(world, defaults: store)
         relaunched.refresh(microphone: .undetermined, hasLoadedBalance: false, balanceUSDMicros: 0)
         relaunched.sessionBegan(userID: "u1", justSignedIn: false)
@@ -144,7 +132,6 @@ struct OnboardingStateTests {
         relaunched.sessionBegan(userID: "u1", justSignedIn: false)
         #expect(relaunched.presentation == nil)
 
-        // Once set up, signing in again does not bring it back either.
         world.keyboard = .added
         world.fullAccess = Date()
         relaunched.refresh(microphone: .granted, hasLoadedBalance: false, balanceUSDMicros: 0)
@@ -171,7 +158,6 @@ struct OnboardingStateTests {
         onboarding.sessionBegan(userID: "u1", justSignedIn: true)
         #expect(onboarding.presentation == nil)
 
-        // Microphone denied and the keyboard removed in Settings, then the app reopened.
         world.keyboard = .notAdded
         let relaunched = coordinator(world, defaults: store)
         relaunched.refresh(microphone: .denied, hasLoadedBalance: false, balanceUSDMicros: 0)
@@ -179,8 +165,6 @@ struct OnboardingStateTests {
         #expect(relaunched.presentation == .firstRun)
         #expect(relaunched.currentStep == .microphone)
 
-        // Allowing the microphone leads straight on to the keyboard, even
-        // though the keyboard once reported Full Access.
         relaunched.refresh(microphone: .granted, hasLoadedBalance: false, balanceUSDMicros: 0)
         #expect(relaunched.currentStep == .keyboard)
         #expect(relaunched.isKeyboardUnconfirmed)
@@ -203,7 +187,6 @@ struct OnboardingStateTests {
         onboarding.sessionBegan(userID: "u1", justSignedIn: false)
         #expect(onboarding.presentation == nil)
 
-        // Back from Settings with the keyboard removed.
         world.keyboard = .notAdded
         onboarding.refresh(microphone: .granted, hasLoadedBalance: false, balanceUSDMicros: 0)
         #expect(onboarding.presentation == .firstRun)
@@ -220,7 +203,6 @@ struct OnboardingStateTests {
         onboarding.skip(.keyboard)
         onboarding.finish()
         #expect(onboarding.presentation == nil)
-        // Still off, but they said not now: no nagging, now or next launch.
         onboarding.refresh(microphone: .denied, hasLoadedBalance: false, balanceUSDMicros: 0)
         #expect(onboarding.presentation == nil)
         let relaunched = coordinator(world, defaults: store)
@@ -228,7 +210,6 @@ struct OnboardingStateTests {
         relaunched.sessionBegan(userID: "u1", justSignedIn: false)
         #expect(relaunched.presentation == nil)
 
-        // Set up later from the checklist, then switched off again.
         world.keyboard = .added
         relaunched.refresh(microphone: .granted, hasLoadedBalance: false, balanceUSDMicros: 0)
         #expect(relaunched.presentation == nil)
@@ -267,8 +248,6 @@ struct OnboardingStateTests {
         #expect(onboarding.presentation == nil)
     }
 
-    // MARK: What the keyboard reports
-
     @Test func theKeyboardRecordsWhenItHadFullAccess() {
         let defaults = defaults()
         #expect(KeyboardPresenceStore.fullAccessSeenAt(defaults: defaults) == nil)
@@ -278,8 +257,6 @@ struct OnboardingStateTests {
         KeyboardPresenceStore.clear(defaults: defaults)
         #expect(KeyboardPresenceStore.fullAccessSeenAt(defaults: defaults) == nil)
     }
-
-    // MARK: The first dictation
 
     private func transcript(_ text: String, at date: Date) -> TranscriptSnapshot {
         TranscriptSnapshot(id: UUID().uuidString, text: text, createdAt: date, chargeText: "")
@@ -298,20 +275,15 @@ struct OnboardingStateTests {
             )
         }
         #expect(phase(after: 3) == .switching)
-        // An older heartbeat or transcript proves nothing about now.
         #expect(phase(after: 3, fullAccess: -60) == .switching)
-        // Waited too long, or switched keyboards and VoiceType did not answer.
         #expect(phase(after: 16) == .stuck)
         #expect(phase(after: 6, changed: 3) == .stuck)
         #expect(phase(after: 3.5, changed: 3) == .switching)
-        // VoiceType appeared with Full Access.
         #expect(phase(after: 6, changed: 3, fullAccess: 3.2) == .ready)
         #expect(phase(after: 40, fullAccess: 20, current: .stuck) == .ready)
-        // A sentence dictated after the step opened.
         let fresh = transcript("  Hello there. ", at: entered.addingTimeInterval(9))
         #expect(phase(after: 10, fullAccess: 4, latest: fresh, current: .ready) == .succeeded("Hello there."))
         #expect(phase(after: 10, fullAccess: 4, latest: transcript("  ", at: entered.addingTimeInterval(9))) == .ready)
-        // Success stays.
         #expect(phase(after: 99, current: .succeeded("Hello there.")) == .succeeded("Hello there."))
     }
 }

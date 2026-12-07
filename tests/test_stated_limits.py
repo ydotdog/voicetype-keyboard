@@ -55,7 +55,6 @@ def test_clip_limits_the_user_is_told_about():
     assert swift_number("VoiceTypeKeyboard/KeyboardViewController.swift", "var holdToTalkThreshold") == 0.4
     assert "maximumDuration: TimeInterval = RecordingSessionPolicy.maximumClipDuration" in text(
         "VoiceTypeKeyboard/KeyboardLocalDictation.swift")
-    # The recording page lets go of the microphone when the keyboard goes quiet.
     assert "Date.now() - lastPing > 3500" in text("VoiceTypeKeyboard/KeyboardVoiceCapture.swift")
     backend = python_constants("backend/main.py")
     live = python_constants("backend/realtime.py")
@@ -124,7 +123,6 @@ def test_the_image_ships_every_server_module_and_stops_cleanly():
     copied = set(re.findall(r"(\w+\.py)", " ".join(re.findall(r"^COPY (.+)$", dockerfile, re.M))))
     assert copied == {p.name for p in (ROOT / "backend").glob("*.py")}
     assert re.search(r"^COPY admin ", dockerfile, re.M)
-    # Without exec the shell keeps PID 1 and uvicorn never sees SIGTERM.
     assert re.search(r'^CMD \["sh", "-c", "exec uvicorn ', dockerfile, re.M)
     pins = dict(re.findall(r"^websockets==(\d+)[\d.]*; python_version (>=|<)", text("backend/requirements.txt"), re.M))
     assert pins and all(int(major) >= 13 for major in pins)
@@ -140,8 +138,6 @@ def test_the_proxy_names_the_caller_and_logs_stay_bounded():
     assert trusted == ["127.0.0.1/32", "::1/128", "172.16.0.0/12"]
     for name in ("Caddyfile.http", "Caddyfile.https"):
         caddy = text(f"deploy/gcp-vm/{name}")
-        # The server trusts these two headers from the proxy, so the proxy must
-        # overwrite whatever the caller sent.
         assert "header_up X-Real-IP {remote_host}" in caddy
         assert "header_up X-Forwarded-For {remote_host}" in caddy
 
@@ -178,6 +174,5 @@ def test_every_file_a_document_points_to_exists() -> None:
         named = re.findall(r"`((?:docs|backend|tests|scripts|website|deploy)/[\w./-]+\.\w+)`", text)
         missing += [f"{page.relative_to(ROOT)} -> {link}" for link in links if not (page.parent / link).exists()]
         missing += [f"{page.relative_to(ROOT)} -> {name}" for name in named if not (ROOT / name).exists()]
-        # A link into one person's disk opens for nobody else and goes stale unseen.
         missing += [f"{page.relative_to(ROOT)} -> {link}" for link in re.findall(r"\]\((file:[^)\s]+)", text)]
     assert not missing, missing

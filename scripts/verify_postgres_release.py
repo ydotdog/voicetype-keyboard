@@ -92,7 +92,6 @@ def verify(database_name: str) -> None:
     import psycopg
 
     database_url = qa_database_url(database_name)
-    # Verify the resolved target before importing main or running any schema SQL.
     with psycopg.connect(database_url, connect_timeout=10) as conn:
         actual_name = conn.execute("SELECT current_database()").fetchone()[0]
         check(actual_name == database_name, "Connection did not resolve to the requested QA database.")
@@ -125,8 +124,6 @@ def verify(database_name: str) -> None:
         return {"text": "QA transcription", "usage": {"input_tokens": 1000, "output_tokens": 100}}
 
     backend.transcribe_audio = fake_transcribe
-    # This script tests database transactions using opaque synthetic clips;
-    # actual decoder/valid-media coverage is in the backend test suite.
     async def fake_audio_duration(audio):
         return 1.0
     backend.measure_audio_duration = fake_audio_duration
@@ -157,8 +154,6 @@ def verify(database_name: str) -> None:
 
     completed_key, concurrent_key = uuid.uuid4().hex, uuid.uuid4().hex
     with TestClient(backend.app) as client:
-        # Startup already initialized/migrated the schema; run it again to prove
-        # the same SQL is safe on an existing database.
         backend.init_db()
         with backend.db() as conn:
             check(conn.execute("SELECT current_database()").fetchone()["current_database"] == database_name, "Backend pool escaped QA database.")
@@ -241,7 +236,6 @@ def verify(database_name: str) -> None:
         backend.SIGNUP_GRANT_ENABLED = True
         welcome_id, welcome_headers = sign_in(client, "welcome")
         check(balance(client, welcome_headers) == 100_000, "First welcome grant failed.")
-        # Simulate a pre-marker account, then migrate twice before deletion.
         marker = backend.signup_grant_identity_hash(f"qa-{run_id}-welcome")
         with backend.db() as conn:
             conn.execute("DELETE FROM signup_grant_claims WHERE identity_hash = %s", (marker,))
@@ -272,8 +266,6 @@ def verify(database_name: str) -> None:
             return {"notification_id": f"{payload['transactionId']}-{kind}-{signed_date}",
                 "notification_type": kind, "signed_date": signed_date, "environment": "LocalTesting",
                 "signed_transaction": fake_jws(signed_transaction)}
-        # QA simulates verified notification input; cryptographic verification
-        # is exercised by the local signed-certificate backend test.
         current_event = refund_event(transaction, "REFUND", 1000)
         original_verifier = backend.verify_storekit_notification
         backend.verify_storekit_notification = lambda signed: current_event
@@ -287,7 +279,6 @@ def verify(database_name: str) -> None:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(lambda _: notify_refund(), range(2)))
             check(all(result.status_code == 200 for result in results), "Concurrent refund notification failed.")
-            # A refund takes back only what is still unspent, so the balance stops at zero.
             check(balance(client, refund_headers) == 0, "Refund did not take back the unspent credit exactly once.")
             current_event = refund_event(transaction, "REFUND_REVERSED", 2000)
             check(notify_refund().status_code == 200, "Refund reversal failed.")
@@ -310,7 +301,6 @@ def verify(database_name: str) -> None:
         finally:
             backend.verify_storekit_notification = original_verifier
 
-    # Recreate the connection pool/application lifespan and read the durable result.
     with TestClient(backend.app) as client:
         replay = transcription(client, alice_headers, concurrent_key, b"concurrent QA clip")
         check(replay.status_code == 200, "Replay after backend restart failed.")
@@ -335,8 +325,6 @@ def main() -> int:
     except VerificationFailure as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
     except Exception as exc:
-        # Database/client exception strings may contain credentials. Emit only
-        # the exception class and keep all connection details out of the output.
         print(f"FAIL: release verification raised {type(exc).__name__}.", file=sys.stderr)
     return 1
 

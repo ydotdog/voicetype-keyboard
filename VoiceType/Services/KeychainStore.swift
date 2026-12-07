@@ -17,8 +17,6 @@ enum KeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
-    /// Returns false when the Keychain refused the value: the caller must not
-    /// go on as if it were stored.
     static func save(_ value: String, service: String, account: String) -> Bool {
         let data = Data(value.utf8)
         let query: [String: Any] = [
@@ -39,7 +37,6 @@ enum KeychainStore {
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
-    /// Returns false when the item may still be there.
     @discardableResult
     static func delete(service: String, account: String) -> Bool {
         let query: [String: Any] = [

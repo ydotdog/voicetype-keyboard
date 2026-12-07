@@ -10,14 +10,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = sorted((ROOT / "backend").glob("*.py"))
 LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
-# A log record may carry IDs, counts, codes and class names. These names hold
-# what people said, what signs them in, or what a provider answered.
 PRIVATE = re.compile(
     r"(^|_)(text|transcript|audio|token|jwt|jws|secret|password|authorization|cookie|"
     r"api_key|body|content|prompt|keywords?|vocabulary|detail|message|payload)(_|$)")
 
 
-# A length, a count, a code or a yes/no about one of those is not the thing itself.
 MEASURE = re.compile(r"(_seconds|_ms|_bytes|_count|_length|_id|_ids|_micros|_code|_type|_status|_revoked|_at)$|^(has|is|no|was)_")
 
 
@@ -62,7 +59,6 @@ def log_violations(source: str, name: str = "<source>") -> list:
             for key, value in zip(keyword.value.keys, keyword.value.values):
                 label = key.value if isinstance(key, ast.Constant) else ""
                 private = [n for n in [str(label), *names_in(value)] if PRIVATE.search(n) and not MEASURE.search(n)]
-                # str(exc) and exc.args quote whatever the other side sent.
                 quoted = [n for n in ast.walk(value) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                           and n.func.id in {"str", "repr"}]
                 if private or quoted:
@@ -108,15 +104,11 @@ def test_the_service_runs_as_one_process():
     assert "uvicorn main:app" in command and "--workers" not in command and "gunicorn" not in command
     assert not re.search(r"^\s*(replicas|scale)\s*:", compose, re.M)
     assert len(re.findall(r"^  backend\w*:$", compose, re.M)) == 1
-    # uvicorn reads this variable as --workers.
     for path in ("backend/Dockerfile", "deploy/gcp-vm/docker-compose.yml", "backend/.env.example"):
         assert "WEB_CONCURRENCY" not in text(path), path
     assert "gunicorn" not in text("backend/requirements.txt")
 
 
-# Wording shown to users is English. What may be written in another script:
-# the names of the languages a person can pick, and the sample sentence the
-# onboarding demo types in Chinese.
 OTHER_SCRIPT = re.compile(r"[Ѐ-ӿ֐-ۿऀ-๿぀-ヿ㐀-鿿가-힯]")
 OTHER_SCRIPT_ALLOWED = {
     "VoiceType/Services/DictationPreferences.swift": r'^\s*case \.\w+: "[^"]+"$',

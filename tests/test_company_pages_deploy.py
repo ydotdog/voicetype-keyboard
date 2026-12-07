@@ -34,7 +34,6 @@ def test_pages_that_fail_verification_are_taken_back_out_with_the_configuration(
     reloaded = []
 
     def verify():
-        # The new pages and configuration are live while they are checked.
         assert (target / "index.html").read_text() == "new page"
         assert config.read_text() == "new config"
         raise AssertionError("page did not match")

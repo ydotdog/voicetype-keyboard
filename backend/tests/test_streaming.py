@@ -79,7 +79,6 @@ def asgi_request(user, key):
         files={"file": ("clip.m4a", b"fake audio", "audio/m4a")},
     )
     scope = {
-        # uvicorn's HTTP protocols report spec 2.3, so responses listen for disconnects.
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
         "method": "POST", "scheme": "http", "path": "/v1/transcriptions", "raw_path": b"/v1/transcriptions",
         "root_path": "", "query_string": b"", "server": ("testserver", 80), "client": ("127.0.0.1", 50000),
@@ -100,7 +99,7 @@ async def leave_after_first_delta(main, scope, body):
         return {"type": "http.disconnect"}
     async def send(message):
         if gone.is_set():
-            return  # uvicorn drops what an app sends to a closed connection.
+            return
         sent.append(message)
         if b"event: delta" in message.get("body", b""):
             gone.set()
@@ -127,10 +126,8 @@ def test_stream_sends_text_deltas_then_the_charged_result(tmp_path, monkeypatch,
     *deltas, (kind, result) = sse_events(response.text)
     assert kind == "done"
     assert {name for name, _ in deltas} == {"delta"}
-    # Deltas are the provider's raw text; only the final result is normalized.
     assert "".join(value["delta"] for _, value in deltas) == "你好, 今天怎么样?"
     assert result["transcript"] == "你好，今天怎么样？"
-    # The final event is the body a request without stream=true receives.
     assert set(result) == set(main.TranscriptionResponse.model_fields)
     cost = main.calculate_cost(model=model, audio_seconds=seconds, transcript=result["transcript"],
                                input_tokens=input_tokens, output_tokens=output_tokens)[0]
@@ -160,7 +157,6 @@ def test_client_that_leaves_mid_stream_is_charged_once_and_can_collect_the_resul
         async def scenario():
             gate["open"] = asyncio.Event()
             received = await leave_after_first_delta(main, *asgi_request(user, "left-early"))
-            # The response has ended; the transcription has not.
             [worker] = main._transcription_stream_tasks
             assert not worker.done()
             gate["open"].set()
@@ -170,7 +166,6 @@ def test_client_that_leaves_mid_stream_is_charged_once_and_can_collect_the_resul
         received = client.portal.call(scenario)
         retry = stream_request(client, user, key="left-early")
     assert sse_events(received) == [("delta", {"delta": "Finished"})]
-    # The retry gets the saved result without another provider call.
     [(kind, result)] = sse_events(retry.text)
     assert (kind, result["transcript"]) == ("done", "Finished anyway.")
     assert calls == ["gpt-4o-mini-transcribe"]
@@ -192,7 +187,6 @@ def test_retry_with_same_key_replays_the_saved_result_without_calling_the_provid
     *_, (kind, result) = sse_events(first.text)
     assert kind == "done"
     assert sse_events(replay.text) == [("done", result)]
-    # The key is shared with requests that do not stream.
     assert plain.headers["content-type"] == "application/json"
     assert plain.json() == result
     assert calls == ["gpt-4o-mini-transcribe"]
@@ -259,7 +253,6 @@ def test_silent_clip_without_text_is_an_ordinary_no_speech_error(tmp_path, monke
         balance = client.get("/v1/me", headers=user["headers"])
     assert response.status_code == 422, response.text
     assert response.json() == NO_SPEECH
-    # A silent clip was processed by the provider, so it is charged and saved.
     charged = 1_000_000 - balance.json()["balance"]["balance_usd_micros"]
     debits, counts = ledger(main)
     assert charged > 0 and [amount for amount, _ in debits] == [-charged]
@@ -322,7 +315,6 @@ def test_shutdown_lets_a_stream_whose_client_left_finish_and_charge(tmp_path, mo
             return worker
         worker = client.portal.call(scenario)
         assert not worker.done()
-    # Leaving the block shuts the application down, which waits for the worker.
     assert worker.done() and not worker.cancelled()
     [(amount, source)], counts = ledger(main)
     assert amount < 0 and source.startswith("transcription:")
@@ -401,7 +393,6 @@ def test_provider_events_are_read_across_chunks_and_line_endings(tmp_path, monke
     body = (
         ": keep-alive\r\n\r\n"
         'data: {"type":"transcript.text.delta","delta":"你好"}\r\n\r\n'
-        # JSON strings may hold U+2028 unescaped; it does not end a line.
         'event: transcript.text.delta\rdata: {"type":"transcript.text.delta","delta":" line break"}\r\r'
         'data: {"type":"transcript.text.delta",\r\ndata:"delta":"!"}\r\n\r\n'
         'data: {"type":"transcript.text.segment","text":"ignored"}\n\n'

@@ -31,7 +31,6 @@ struct AccountSessionTests {
         #expect(account.token.isEmpty)
         #expect(account.userID.isEmpty)
         #expect(account.errorMessage?.contains("couldn't save your sign-in") == true)
-        // Nothing of it survives a restart, and the keyboard was given nothing.
         let relaunched = AccountStore(backend: DeferredAccountBackend())
         #expect(!relaunched.isSignedIn)
         #expect(relaunched.userID.isEmpty)
@@ -46,7 +45,6 @@ struct AccountSessionTests {
 
         account.saveToken = { _ in false }
         account.apply(auth: auth("B", balance: 200))
-        // Not B's account ID over A's stored token, now or after a restart.
         #expect(!account.isSignedIn)
         #expect(account.userID.isEmpty)
         #expect(account.errorMessage != nil)
@@ -54,7 +52,6 @@ struct AccountSessionTests {
         #expect(!relaunched.isSignedIn)
         #expect(relaunched.userID.isEmpty)
 
-        // Signing in works again once the device stores the session.
         account.saveToken = { _ in true }
         account.apply(auth: auth("B", balance: 200))
         #expect(account.userID == auth("B").user.id)
@@ -87,21 +84,17 @@ struct AccountSessionTests {
             KeychainStore.delete(service: "com.kyleqi.voicetype.account", account: "userToken")
             AccountStore(backend: DeferredAccountBackend()).signOut()
         }
-        // The Keychain is unavailable: the new token is refused, and so is
-        // deleting the old one.
         account.saveToken = { _ in false }
         account.deleteToken = { false }
         account.apply(auth: auth("B"))
         #expect(!account.isSignedIn)
         #expect(KeychainStore.read(service: "com.kyleqi.voicetype.account", account: "userToken") == "test-token-A")
 
-        // After a restart the app still asks to sign in, and the keyboard has no session.
         let relaunched = AccountStore(backend: DeferredAccountBackend())
         #expect(!relaunched.isSignedIn)
         #expect(relaunched.token.isEmpty)
         #expect(KeyboardCredentialStore.current() == nil)
 
-        // A sign-in that is stored ends the signed-out state for good.
         relaunched.apply(auth: auth("B"))
         #expect(AccountStore(backend: DeferredAccountBackend()).userID == auth("B").user.id)
     }
@@ -126,7 +119,6 @@ struct AccountSessionTests {
         #expect(backend.deleteRequests == 0)
         #expect(account.isSignedIn)
         #expect(account.errorMessage == "A purchase hasn't been added to your credit yet.")
-        // Once nothing is waiting, deleting goes ahead.
         await account.deleteAccount { nil }
         #expect(backend.deleteRequests == 1)
     }
@@ -137,14 +129,12 @@ struct AccountSessionTests {
         TranscriptPasteboard.copy("A's words", pasteboard: pasteboard, defaults: defaults)
         TranscriptPasteboard.clearCopiedTranscript(pasteboard: pasteboard, defaults: defaults)
         #expect(!pasteboard.hasStrings)
-        // Something the user copied afterwards is theirs, and stays.
         TranscriptPasteboard.copy("A's words", pasteboard: pasteboard, defaults: defaults)
         pasteboard.string = "copied elsewhere"
         TranscriptPasteboard.clearCopiedTranscript(pasteboard: pasteboard, defaults: defaults)
         #expect(pasteboard.hasStrings)
         UIPasteboard.remove(withName: pasteboard.name)
 
-        // Signing out takes a copied transcript off the system pasteboard.
         let account = AccountStore(backend: DeferredAccountBackend())
         account.apply(auth: auth("A"))
         TranscriptPasteboard.copy("A's words")
@@ -271,7 +261,6 @@ struct AccountSessionTests {
         await refresh.value
         #expect(SharedTranscriptStore.latest.text.isEmpty)
         #expect(SharedTranscriptStore.history.isEmpty)
-        // The private owner-bound copy also survives an application restart.
         let relaunched = AccountStore(backend: DeferredAccountBackend())
         defer { relaunched.signOut() }
         #expect(!relaunched.isSignedIn)
@@ -314,14 +303,11 @@ struct AccountSessionTests {
         account.apply(auth: auth("A"))
         defer { account.signOut() }
         account.apply(auth: auth("B"))
-        // The keyboard was still finishing A's clip, wrote its result after
-        // the switch, and was ended before it could take the result back.
         SharedTranscriptStore.publish(
             TranscriptSnapshot(id: "late-A", text: "Owner A only", createdAt: Date(), chargeText: nil),
             for: auth("A").user.id)
         #expect(SharedTranscriptStore.latest.text.isEmpty)
         #expect(SharedTranscriptStore.history.isEmpty)
-        // The next profile refresh removes it from the device.
         account.apply(user: auth("B").user)
         #expect(SharedTranscriptStore.history(for: auth("A").user.id).isEmpty)
         #expect(SharedTranscriptStore.latest(for: auth("A").user.id).text.isEmpty)
@@ -384,7 +370,6 @@ struct AccountSessionTests {
     @Test func purchaseWithoutAnAccountTokenIsNotBlamedOnAnotherAccount() throws {
         let owner = UUID()
         #expect(StoreKitTransactionPolicy.refusal(transactionAccount: owner, signedInAccount: UUID()) == .differentAccount)
-        // No account can claim it, so it doesn't matter whether the ID has loaded.
         #expect(StoreKitTransactionPolicy.refusal(transactionAccount: nil, signedInAccount: nil) == .unlinkedPurchase)
         let unlinked = StoreKitTransactionPolicy.refusal(transactionAccount: nil, signedInAccount: owner)
         #expect(unlinked == .unlinkedPurchase)
@@ -394,8 +379,6 @@ struct AccountSessionTests {
     }
 
     @Test func purchaseIsNotBlamedOnAnotherAccountWhileTheSignedInAccountIDIsUnknown() async throws {
-        // Deleting the app clears UserDefaults but keeps the Keychain sign-in, so
-        // a reinstall stays signed in without an ID until a profile request succeeds.
         let original = AccountStore(backend: DeferredAccountBackend())
         original.apply(auth: auth("A"))
         UserDefaults.standard.removeObject(forKey: "accountUserID")
@@ -429,8 +412,6 @@ struct AccountSessionTests {
         defer { account.signOut() }
         let store = StoreKitService()
         await store.checkPurchases(account: account)
-        // One request loads the ID for matching; the other is the usual balance
-        // refresh after the check.
         #expect(backend.profileRequests == 2)
         #expect(account.appAccountToken == UUID(uuidString: auth("A").user.id))
     }
@@ -482,7 +463,6 @@ struct AccountSessionTests {
         #expect(timeout.errorDescription == "The service is temporarily unavailable. Please try again in a moment.")
         let silent = BackendClientError.httpError(status: 422, message: "No speech was detected in this recording. The audio was still processed and charged.", context: .general)
         #expect(silent.errorDescription == "No speech was detected in this recording. The audio was still processed and charged.")
-        // An older backend sends no code, so its silent clip stays in History.
         #expect(!silent.isNoSpeech)
 
         let coded = Data(#"{"detail":"No speech was detected in this recording. The audio was still processed and charged.","code":"no_speech"}"#.utf8)
@@ -493,7 +473,6 @@ struct AccountSessionTests {
         #expect(noSpeech.errorDescription == silent.errorDescription)
         #expect(BackendClient.backendErrorCode(from: Data(#"{"detail":"Unsupported transcription model: x"}"#.utf8)) == nil)
         #expect(BackendClient.backendErrorCode(from: proxyPage) == nil)
-        // A code of an unexpected type is ignored and never hides the detail.
         let numericCode = Data(#"{"detail":"Busy","code":7}"#.utf8)
         #expect(BackendClient.backendMessage(from: numericCode) == "Busy")
         #expect(BackendClient.backendErrorCode(from: numericCode) == nil)

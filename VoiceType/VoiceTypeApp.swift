@@ -26,8 +26,6 @@ final class AppState: ObservableObject {
         guard url.scheme?.lowercased() == AppConstants.appURLScheme else { return }
         let route = url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         switch route {
-        // The keyboard links here when it can't record yet: Home shows what
-        // is missing. "record" is an older link to the same place.
         case "record", "keyboard": presentHome()
         case "keyboard-setup": presentKeyboardSetup()
         default: break
