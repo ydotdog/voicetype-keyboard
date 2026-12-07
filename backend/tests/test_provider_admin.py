@@ -258,3 +258,47 @@ def test_admin_prefix_cannot_overlap_existing_route(prefix, existing, monkeypatc
     store = ProviderConfigStore("", "", lambda: ProviderSettings("whisper-1", "test", "test-key"))
     with pytest.raises(ValueError, match="overlaps"):
         install_admin(app, store, {}, logging.getLogger("test-owner-prefix"))
+
+
+def test_restore_succeeds_even_with_blank_or_invalid_form_fields(owner, monkeypatch):
+    main, c = owner
+    login(c)
+    upstream(monkeypatch)
+    first = body()
+    first["test_token"] = post(c, "test", first).json()["test_token"]
+    saved = post(c, "config", first)
+    assert saved.status_code == 200
+    rev = saved.json()["current"]["revision"]
+    # Testing and applying a restore must work even if unsaved form fields are empty/invalid.
+    restore_req = dict(model="", account_id="invalid spaces!", api_key="",
+                       expected_revision=rev, restore_revision="environment", test_token="")
+    tested = post(c, "test", restore_req)
+    assert tested.status_code == 200, tested.text
+    restore_req["test_token"] = tested.json()["test_token"]
+    restored = post(c, "config", restore_req)
+    assert restored.status_code == 200, restored.text
+    assert main.provider_store.current().api_key == "original-api-secret"
+
+
+def test_admin_headers_preserve_duplicate_response_headers(tmp_path, monkeypatch):
+    from fastapi.responses import JSONResponse
+    monkeypatch.setenv("ADMIN_BASE_PATH", "/admin")
+    monkeypatch.setenv("ADMIN_SESSION_SECRET", "private-owner-test-secret-" * 3)
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", password_hash("test-owner-password"))
+    monkeypatch.setenv("ADMIN_ORIGIN", "https://testserver")
+    app = FastAPI()
+    store = ProviderConfigStore("", "", lambda: ProviderSettings("whisper-1", "test", "test-key"))
+    install_admin(app, store, {}, logging.getLogger("test-admin-headers"))
+
+    @app.get("/admin/multi-cookie")
+    def multi_cookie():
+        response = JSONResponse({"ok": True})
+        response.set_cookie("a", "1")
+        response.set_cookie("b", "2")
+        return response
+
+    with TestClient(app, base_url="https://testserver") as client:
+        response = client.get("/admin/multi-cookie")
+    assert response.status_code == 200
+    assert len(response.headers.get_list("set-cookie")) == 2
+    assert response.headers["cache-control"] == "no-store"

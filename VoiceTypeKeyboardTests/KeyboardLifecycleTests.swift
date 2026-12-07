@@ -773,6 +773,96 @@ struct KeyboardLifecycleTests {
         }
     }
 
+    @Test func stopWaitingReEnablesActionControlAfterWaitThreshold() async throws {
+        try await withCleanStores {
+            let controller = FixtureKeyboardController()
+            controller.fixture.stopWaitingAfter = 0.05
+            controller.proxy.testDocumentIdentifier = UUID()
+            try await withVisibleController(controller) {
+                try recordAndStopClip(controller)
+                let action = try control("keyboard.primaryAction", in: controller)
+                #expect(!action.isEnabled)
+                #expect(action.accessibilityLabel == "Transcribing")
+
+                try await Task.sleep(for: .milliseconds(80))
+                // Refresh without any other state changing: canStopWaiting alone must update UI.
+                controller.textDidChange(nil)
+                #expect(action.isEnabled)
+                #expect(action.accessibilityLabel == "Transcribing. Tap to stop waiting")
+
+                tap(action)
+                #expect(action.accessibilityLabel == "Tap to speak")
+                controller.fixture.holdsResponse = false
+            }
+        }
+    }
+
+    @Test func holdToTalkImmediateFailureDoesNotStartSecondClipOnFingerUp() throws {
+        try withCleanStores {
+            let controller = FixtureKeyboardController()
+            controller.proxy.testDocumentIdentifier = UUID()
+            controller.fixture.capture.startResult = .failed(unavailable: true, message: "mic busy")
+            try withVisibleController(controller) {
+                let action = try control("keyboard.primaryAction", in: controller)
+                let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
+
+                action.sendActions(for: .touchDown)
+                #expect(controller.fixture.capture.startCount == 1)
+                #expect(helper.text == "Couldn't record here. Try again.")
+
+                // Lifting the finger after an immediate failure must not start a new recording or clear the notice.
+                action.sendActions(for: .touchUpInside)
+                #expect(controller.fixture.capture.startCount == 1)
+                #expect(helper.text == "Couldn't record here. Try again.")
+            }
+        }
+    }
+
+    @Test func clearingFieldAfterFirstPartialDetectsEditBeforeSecondPartial() async throws {
+        try await withCleanStores {
+            let controller = FixtureKeyboardController()
+            controller.fixture.holdsResponse = true
+            controller.fixture.partials = ["Good morning"]
+            controller.proxy.testDocumentIdentifier = UUID()
+            try await withVisibleController(controller) {
+                try startClip(controller)
+                hear(controller, seconds: 1)
+                let action = try control("keyboard.primaryAction", in: controller)
+                tap(action)
+                try await waitUntil { controller.proxy.documentText == "Good morning" }
+
+                // User clears the field after only a single partial was typed.
+                controller.proxy.documentText = ""
+                controller.textDidChange(nil)
+                controller.fixture.sendPartial?("Good morning everyone.")
+                try await Task.sleep(for: .milliseconds(30))
+                controller.textDidChange(nil)
+
+                // Must detect the field was cleared instead of appending only " everyone.".
+                #expect(controller.proxy.documentText == "")
+                controller.fixture.holdsResponse = false
+            }
+        }
+    }
+
+    @Test func switchingTypingPagesDoesNotAccumulateGlobeButtonConstraints() throws {
+        try withCleanStores {
+            let controller = FixtureKeyboardController()
+            controller.fullAccess = false
+            controller.showGlobe = true
+            controller.proxy.testDocumentIdentifier = UUID()
+            try withVisibleController(controller) {
+                let typing = try #require(descendant("keyboard.typing", in: controller.view) as? KeyboardTypingView)
+                let initialCount = typing.nextKeyboardButton.constraints.count
+                for _ in 0..<5 {
+                    try control("keyboard.numbers", in: controller).sendActions(for: .touchUpInside)
+                    try control("keyboard.letters", in: controller).sendActions(for: .touchUpInside)
+                }
+                #expect(typing.nextKeyboardButton.constraints.count == initialCount)
+            }
+        }
+    }
+
     /// Reading `UIPasteboard.general` from a test shows the system paste
     /// prompt and stalls the run, so paste tests get a throwaway pasteboard.
     private func withPrivatePasteboard(body: (UIPasteboard) throws -> Void) throws {

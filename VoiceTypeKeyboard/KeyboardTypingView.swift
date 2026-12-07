@@ -93,6 +93,11 @@ final class KeyboardTypingView: UIView {
 
         bannerButton.translatesAutoresizingMaskIntoConstraints = false
         bannerButton.accessibilityIdentifier = "keyboard.fullAccessBanner"
+        // Activated once on the persistent globe button so switching pages
+        // does not accumulate duplicate width constraints.
+        let globeWidth = nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44)
+        globeWidth.priority = UILayoutPriority(999)
+        globeWidth.isActive = true
         bannerButton.accessibilityHint = Self.fullAccessPath
         bannerButton.titleLabel?.numberOfLines = 2
         bannerButton.titleLabel?.textAlignment = .center
@@ -257,12 +262,8 @@ final class KeyboardTypingView: UIView {
         row.axis = .horizontal
         row.spacing = 6
         row.distribution = .fill
-        // A hidden arranged view gets a required zero width from the stack.
-        let globeWidth = nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44)
-        globeWidth.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             pageKey.widthAnchor.constraint(equalToConstant: 46),
-            globeWidth,
             returnKey.widthAnchor.constraint(equalToConstant: 88)
         ])
         return row

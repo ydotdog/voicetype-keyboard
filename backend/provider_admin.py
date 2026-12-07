@@ -156,8 +156,8 @@ class LoginInput(BaseModel):
 
 
 class ConfigInput(BaseModel):
-    model: str = Field(min_length=1, max_length=128)
-    account_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    model: str = Field(default="", max_length=128)
+    account_id: str = Field(default="", max_length=64)
     api_key: SecretStr = SecretStr("")
     expected_revision: str = Field(max_length=64)
     restore_revision: Optional[str] = Field(default=None, max_length=64)
@@ -248,6 +248,10 @@ def install_admin(app, store: ProviderConfigStore, models: dict, logger) -> None
         if body.restore_revision:
             value = store.version(body.restore_revision)
         else:
+            if not body.model:
+                raise HTTPException(422, "Model is required.")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", body.account_id):
+                raise HTTPException(422, "Account ID must use letters, digits, ., _, or -.")
             key = body.api_key.get_secret_value().strip() or current.api_key
             if not key or len(key) > 512 or any(ch.isspace() for ch in key):
                 raise HTTPException(400, "Enter a valid API key.")
@@ -268,11 +272,13 @@ def install_admin(app, store: ProviderConfigStore, models: dict, logger) -> None
                 return
             async def secure_send(message):
                 if message["type"] == "http.response.start":
-                    headers = dict(message.get("headers", []))
-                    headers.update({b"cache-control": b"no-store", b"referrer-policy": b"no-referrer",
+                    security = {
+                        b"cache-control": b"no-store", b"referrer-policy": b"no-referrer",
                         b"x-content-type-options": b"nosniff", b"x-frame-options": b"DENY",
-                        b"content-security-policy": b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"})
-                    message = {**message, "headers": list(headers.items())}
+                        b"content-security-policy": b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                    }
+                    kept = [(k, v) for k, v in message.get("headers", []) if k.lower() not in security]
+                    message = {**message, "headers": kept + list(security.items())}
                 await send(message)
             await self.app(scope, receive, secure_send)
     app.add_middleware(AdminHeaders)

@@ -122,7 +122,7 @@ def test_stream_sends_text_deltas_then_the_charged_result(tmp_path, monkeypatch,
         response = stream_request(client, user, key="streamed-clip", model=model)
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("text/event-stream")
-    assert response.headers["cache-control"] == "no-cache, no-transform"
+    assert response.headers["cache-control"] == "no-store, no-cache, no-transform"
     assert response.headers["x-accel-buffering"] == "no"
     *deltas, (kind, result) = sse_events(response.text)
     assert kind == "done"

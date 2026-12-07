@@ -26,6 +26,7 @@ struct OnboardingFlowView: View {
     /// when a step completes, so its check mark can be seen.
     @State private var displayed: OnboardingStep?
     @State private var justCompleted = false
+    @State private var advanceTask: Task<Void, Never>?
     @State private var openedSettings = false
 
     private var step: OnboardingStep { displayed ?? onboarding.currentStep }
@@ -69,6 +70,10 @@ struct OnboardingFlowView: View {
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .onAppear { if displayed == nil { displayed = onboarding.currentStep } }
+        .onDisappear {
+            advanceTask?.cancel()
+            advanceTask = nil
+        }
         .onChange(of: onboarding.currentStep) { _, next in
             advance(to: next)
         }
@@ -76,6 +81,9 @@ struct OnboardingFlowView: View {
     }
 
     private func skipCurrentStep() {
+        advanceTask?.cancel()
+        advanceTask = nil
+        justCompleted = false
         if step == .tryIt {
             onboarding.finish()
             return
@@ -85,15 +93,31 @@ struct OnboardingFlowView: View {
     }
 
     /// The step on screen was completed: show its check mark, then move on.
+    /// Moving backward (for example when a permission is revoked or balance
+    /// loads at zero) transitions immediately without a completion beat.
     private func advance(to next: OnboardingStep) {
-        guard next != displayed, !justCompleted else { return }
+        guard next != displayed else { return }
+        let currentIndex = displayed.flatMap { OnboardingStep.allCases.firstIndex(of: $0) }
+        let nextIndex = OnboardingStep.allCases.firstIndex(of: next)
+        let movingForward = if let currentIndex, let nextIndex { nextIndex > currentIndex } else { false }
+        guard movingForward else {
+            advanceTask?.cancel()
+            advanceTask = nil
+            justCompleted = false
+            withAnimation(.snappy(duration: 0.35)) { displayed = next }
+            return
+        }
+        guard !justCompleted else { return }
         justCompleted = true
-        Task {
+        advanceTask?.cancel()
+        advanceTask = Task {
             try? await Task.sleep(for: .milliseconds(1100))
+            guard !Task.isCancelled else { return }
             withAnimation(.snappy(duration: 0.35)) {
                 displayed = onboarding.currentStep
                 justCompleted = false
             }
+            advanceTask = nil
         }
     }
 }
@@ -340,11 +364,35 @@ struct CreditStepContent: View {
                         await store.loadProducts()
                     }
 
+                if let status = store.statusMessage {
+                    Text(status)
+                        .font(.footnote)
+                        .foregroundStyle(Stage.creamSoft)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let error = store.errorMessage {
                     Text(error)
                         .font(.footnote)
                         .foregroundStyle(Stage.live)
+                        .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if store.products.isEmpty {
+                    if store.isLoading {
+                        ProgressView()
+                            .tint(Stage.cream)
+                            .padding(.top, 4)
+                    } else {
+                        Button("Reload packs") {
+                            Task { await store.loadProducts() }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Stage.cream)
+                        .padding(.top, 4)
+                    }
                 }
             }
             .padding(.horizontal, 24)

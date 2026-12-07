@@ -40,6 +40,7 @@ final class RecordingController: NSObject, ObservableObject {
     /// Where the keyboard leaves clips it recorded.
     var keyboardClipInbox: KeyboardClipInbox? = .shared
     private weak var recoveryAccount: AccountStore?
+    private var recoverySessionID: UUID?
     private var historyRetryTask: Task<Void, Never>?
     private var historyRetryWatchdog: Task<Void, Never>?
     private var historyRetryExecutionID: UUID?
@@ -109,7 +110,12 @@ final class RecordingController: NSObject, ObservableObject {
     }
 
     func reconcileFailedTranscription(account: AccountStore) {
+        let sessionChanged = recoverySessionID != nil && recoverySessionID != account.sessionID
         recoveryAccount = account
+        recoverySessionID = account.sessionID
+        if sessionChanged || !account.isSignedIn {
+            retryErrorMessage = nil
+        }
         if let retrySession = historyRetrySessionID,
            !account.matchesSession(retrySession, token: historyRetryToken) {
             cancelHistoryRetry()
@@ -122,6 +128,13 @@ final class RecordingController: NSObject, ObservableObject {
             publishFailedTranscriptions()
             return
         }
+        // After a reinstall, the Keychain token is present before `/v1/me`
+        // supplies `userID`. Wait until the owner is known before removing
+        // other owners' recordings or adopting keyboard clips.
+        guard !account.userID.isEmpty else {
+            publishFailedTranscriptions()
+            return
+        }
         do { try recoveryQueue.removeOtherOwners(keeping: account.userID) }
         catch { retryErrorMessage = "A previous account's saved audio could not be removed. Try again after freeing storage." }
         adoptKeyboardClips(userID: account.userID)
@@ -131,6 +144,7 @@ final class RecordingController: NSObject, ObservableObject {
     /// The account changed. Saved recordings follow the account's own rule;
     /// a retry for the previous session stops.
     func cancel(discardFailed: Bool = true) {
+        retryErrorMessage = nil
         if discardFailed, let account = recoveryAccount, !account.isSignedIn, account.shouldDiscardPendingRecording {
             discardAllFailedTranscriptions()
         }
@@ -147,13 +161,13 @@ final class RecordingController: NSObject, ObservableObject {
     /// the upload failed or iOS ended the keyboard first. They join the saved
     /// recordings in History, where a retry reuses the clip's request ID.
     private func adoptKeyboardClips(userID: String) {
-        guard let inbox = keyboardClipInbox else { return }
+        guard !userID.isEmpty, let inbox = keyboardClipInbox else { return }
         // A keyboard iOS ended while it recorded left its audio as it was
         // heard; it becomes a saved clip like any other.
         inbox.recoverJournals()
         inbox.sweep()
         for clip in inbox.clips() where clip.userID != userID { inbox.remove(clip.requestID) }
-        for clip in inbox.abandoned() {
+        for clip in inbox.abandoned() where clip.userID == userID {
             let recording = RecoverableRecording(
                 fileURL: inbox.audioURL(for: clip.requestID), duration: clip.duration, clipStartTime: nil,
                 requestID: clip.requestID, userID: clip.userID, createdAt: clip.createdAt, context: clip.context
@@ -304,6 +318,13 @@ final class RecordingController: NSObject, ObservableObject {
             catch { retryErrorMessage = "Transcription finished, but its saved audio could not be removed." }
         } catch {
             guard isCurrentHistoryRetry(executionID, account: account, sessionID: sessionID, token: token) else { return }
+            if case BackendClientError.httpError(status: 401, message: _, context: .general, code: _) = error {
+                // Keep the saved recording and return to Sign In so the user
+                // does not tap Sign out in Settings and discard saved audio.
+                account.signOut(preservePendingRecording: true)
+                account.errorMessage = error.localizedDescription
+                return
+            }
             if Self.isNoSpeech(error) {
                 discardSilentRecording(id: recording.requestID)
                 // A silent clip is still charged, so the balance shown has changed.

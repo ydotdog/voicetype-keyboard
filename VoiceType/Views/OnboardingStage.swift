@@ -168,7 +168,8 @@ struct DemoClock<Content: View>: View {
             content(stillTime)
         } else {
             TimelineView(.animation) { context in
-                content(context.date.timeIntervalSince(start).truncatingRemainder(dividingBy: period))
+                let elapsed = max(0, context.date.timeIntervalSince(start))
+                content(elapsed.truncatingRemainder(dividingBy: period))
             }
         }
     }
@@ -938,8 +939,8 @@ struct VoiceHero: View {
     static let stillTime = 3.4
 
     var body: some View {
-        let index = min(Self.lines.count - 1, Int(time / Self.lineLength))
-        let local = time - Double(index) * Self.lineLength
+        let index = max(0, min(Self.lines.count - 1, Int(time / Self.lineLength)))
+        let local = max(0, time - Double(index) * Self.lineLength)
         let line = Self.lines[index]
         let speaking = Motion.ramp(local, 0.2, 0.5) * (1 - Motion.ramp(local, 3.1, 3.4))
         let fade = 1 - Motion.ramp(local, 4.7, 5.2)

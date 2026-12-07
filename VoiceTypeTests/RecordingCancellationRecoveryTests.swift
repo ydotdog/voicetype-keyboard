@@ -1,5 +1,7 @@
 import Foundation
+import SwiftUI
 import Testing
+import UIKit
 @testable import VoiceType
 
 @Suite(.serialized)
@@ -230,6 +232,62 @@ struct RecordingCancellationRecoveryTests {
         reopened.reconcileFailedTranscription(account: account)
         #expect(!reopened.hasFailedTranscription)
         #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings.isEmpty)
+    }
+
+    @Test func historyRetry401SignsOutWhilePreservingSavedRecording() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanUp() }
+        let id = try #require(fixture.seedFailures(owner: ownerID, count: 1).first)
+        let account = AccountStore(backend: CaptureAccountBackend())
+        defer { account.signOut() }
+        account.apply(auth: auth(ownerID))
+        let controller = fixture.controller()
+        defer { controller.cancel() }
+        controller.reconcileFailedTranscription(account: account)
+
+        let retry = Task { await controller.retryFailedTranscription(id: id, account: account) }
+        try await waitUntil { !fixture.pendingTranscriptions.isEmpty }
+        fixture.respond(to: id, with: .failure(BackendClientError.httpError(
+            status: 401, message: "Your session expired. Sign in again.", context: .general
+        )))
+        await retry.value
+
+        #expect(!account.isSignedIn)
+        #expect(!account.shouldDiscardPendingRecording)
+        #expect(account.errorMessage == "Your session expired. Sign in again.")
+        // Reconciling the expired sign-out keeps the audio on disk for the owner.
+        controller.reconcileFailedTranscription(account: account)
+        #expect(RecordingRecoveryQueue(directory: fixture.recoveryDirectory).recordings[id] != nil)
+    }
+
+    @Test func retryErrorMessageClearsOnSignOutAndAccountSwitch() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanUp() }
+        let id = try #require(fixture.seedFailures(owner: ownerID, count: 1).first)
+        let account = AccountStore(backend: CaptureAccountBackend())
+        defer { account.signOut() }
+        account.apply(auth: auth(ownerID))
+        let controller = fixture.controller()
+        defer { controller.cancel() }
+        controller.reconcileFailedTranscription(account: account)
+
+        let retry = Task { await controller.retryFailedTranscription(id: id, account: account) }
+        try await waitUntil { !fixture.pendingTranscriptions.isEmpty }
+        fixture.respond(to: id, with: .failure(BackendClientError.invalidResponse))
+        await retry.value
+        #expect(controller.retryErrorMessage != nil)
+
+        // Switching to another account clears the previous account's retry error.
+        account.apply(auth: auth("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"))
+        controller.reconcileFailedTranscription(account: account)
+        #expect(controller.retryErrorMessage == nil)
+    }
+
+    @Test func voiceHeroHandlesNegativeTimeWithoutCrashing() {
+        let host = UIHostingController(rootView: VoiceHero(time: -12.0))
+        host.view.frame = CGRect(x: 0, y: 0, width: 360, height: 220)
+        host.view.layoutIfNeeded()
+        #expect(host.view.bounds.width == 360)
     }
 }
 

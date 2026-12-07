@@ -1625,3 +1625,59 @@ def test_a_recording_sent_live_and_then_uploaded_is_paid_for_once(tmp_path, monk
     upload_alone = -next(amount for amount, source in debits if source == f"transcription:{reference.json()['id']}")
     recording = [amount for amount, source in debits if source != f"transcription:{reference.json()['id']}"]
     assert -sum(recording) == max(487, upload_alone)
+
+
+def test_stopped_relay_does_not_forward_queued_or_pending_frames():
+    """Once relay.stop() is called, frames already queued in inbox or pending
+    must not be forwarded to the provider."""
+    sent = []
+
+    class FakeUpstream:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+    class FakeSocket:
+        async def send_text(self, text):
+            pass
+
+    async def reserve(_seconds):
+        pass
+
+    async def on_commit():
+        pass
+
+    async def run():
+        relay = realtime.RealtimeRelay(
+            FakeSocket(), model=LIVE, upstream_url="wss://example.invalid", api_key="k",
+            configuration={}, ready_payload={}, reserve=reserve, on_commit=on_commit,
+        )
+        relay.upstream = FakeUpstream()
+        relay.pending = [LOUD, LOUD, LOUD]
+        relay.pending_bytes = len(LOUD) * 3
+        relay.inbox.put_nowait(("client", {"type": "websocket.receive", "bytes": LOUD}))
+        relay.inbox.put_nowait(("upstream", json.dumps({"type": "session.updated"})))
+        relay.stop(realtime.superseded_error())
+        with pytest.raises(realtime.RealtimeError) as exc:
+            await relay._relay()
+        assert exc.value.code == "superseded"
+        assert relay.forwarded_bytes == 0
+
+    asyncio.run(run())
+    assert sent == []
+
+
+def test_realtime_meter_stops_session_when_hold_was_removed(tmp_path, monkeypatch):
+    """If an upload or account deletion removed the live hold, metering must
+    detect rowcount == 0 and stop the session immediately instead of continuing."""
+    main = load_realtime_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        fund(client, alice)
+        session = {
+            "id": "s1", "user_id": user_id(alice), "request_key": "clip-gone",
+            "model": LIVE, "reservation_id": "missing-hold", "held": 1_000_000,
+            "holds_all_credit": False, "metered_seconds": 0.0,
+        }
+        with pytest.raises(realtime.RealtimeError) as exc:
+            asyncio.run(main.extend_realtime_hold(session, main.REALTIME_METER_SAVE_SECONDS + 1.0))
+        assert exc.value.code == "superseded"

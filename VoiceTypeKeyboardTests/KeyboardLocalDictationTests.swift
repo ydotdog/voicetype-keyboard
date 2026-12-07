@@ -1458,6 +1458,86 @@ struct KeyboardLocalDictationTests {
         }
     }
 
+    @Test func accountChangeDuringLiveFailureRemovesDraftHidesNoticeAndDoesNotRewriteInbox() async throws {
+        try await withKeyboard { controller, fixture in
+            fixture.liveModel = "gpt-live-transcribe"
+            fixture.holdsResponse = true
+            fixture.result = .failure(BackendClientError.httpError(status: 401, message: "Session expired", context: .general))
+            controller.holdToTalkThreshold = 0
+            controller.proxy.insertText("Note: ")
+            let action = try control("keyboard.primaryAction", in: controller)
+            let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
+
+            action.sendActions(for: .touchDown)
+            let live = try #require(fixture.liveTransports.first)
+            try await waitUntil { !live.transport.sentTexts.isEmpty }
+            fixture.capture.speak(seconds: 1)
+            live.transport.deliver(#"{"type":"partial","text":"account A secret"}"#)
+            try await waitUntil { controller.proxy.documentText == "Note: account A secret" }
+            action.sendActions(for: .touchUpInside)
+
+            // Account switches to B while live transcription fails and falls back.
+            fixture.credential = KeyboardCredential(token: "token-b", userID: "user-2")
+            fixture.inbox.removeAll()
+            live.transport.fail(URLError(.networkConnectionLost))
+            fixture.holdsResponse = false
+            try await waitUntil { action.accessibilityLabel == "Tap to speak" }
+
+            // Account A's live draft is removed and no error banner leaks to Account B.
+            #expect(controller.proxy.documentText == "Note: ")
+            #expect(helper.isHidden)
+            #expect(fixture.inbox.clips().isEmpty)
+        }
+    }
+
+    @Test func accountChangeBeforeMicrophoneStartsAbandonsWithoutJournalOrLiveStream() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        fixture.liveModel = "gpt-live-transcribe"
+        fixture.capture.startResult = nil
+        let dictation = fixture.makeDictation()
+        #expect(dictation.start())
+        #expect(dictation.phase == .starting)
+
+        // Account signs out before the microphone emits `.started`.
+        fixture.credential = nil
+        fixture.capture.onEvent?(.started(sampleRate: 16_000))
+
+        #expect(dictation.phase == .idle)
+        #expect(fixture.outcomes == [.discarded])
+        #expect(fixture.liveTransports.isEmpty)
+        #expect(fixture.inbox.journalIDs().isEmpty)
+    }
+
+    @Test func stopWaitingAfterAccountChangeDiscardsLiveDraftInsteadOfKeepingIt() async throws {
+        try await withKeyboard(configure: { $0.stopWaitingAfter = 0.02 }) { controller, fixture in
+            fixture.liveModel = "gpt-live-transcribe"
+            controller.holdToTalkThreshold = 0
+            controller.proxy.insertText("Note: ")
+            let action = try control("keyboard.primaryAction", in: controller)
+            let helper = try #require(descendant("keyboard.helper", in: controller.view) as? UILabel)
+
+            action.sendActions(for: .touchDown)
+            let live = try #require(fixture.liveTransports.first)
+            try await waitUntil { !live.transport.sentTexts.isEmpty }
+            fixture.capture.speak(seconds: 1)
+            live.transport.deliver(#"{"type":"partial","text":"private draft"}"#)
+            try await waitUntil { controller.proxy.documentText == "Note: private draft" }
+            action.sendActions(for: .touchUpInside)
+
+            // Wait past stopWaitingAfter, switch account, then tap Stop Waiting.
+            try await Task.sleep(for: .milliseconds(50))
+            fixture.credential = KeyboardCredential(token: "token-b", userID: "user-2")
+            controller.textDidChange(nil)
+            try await waitUntil { action.isEnabled && action.accessibilityLabel == "Transcribing. Tap to stop waiting" }
+            action.sendActions(for: .touchDown)
+            action.sendActions(for: .touchUpInside)
+
+            #expect(controller.proxy.documentText == "Note: ")
+            #expect(helper.isHidden)
+        }
+    }
+
     // MARK: Helpers
 
     @MainActor
@@ -1524,6 +1604,7 @@ struct KeyboardLocalDictationTests {
         var liveStartError: (any Error)?
         var liveResultTimeout: Duration = .seconds(15)
         var stopTail: TimeInterval = 0
+        var stopWaitingAfter: TimeInterval = 8
         /// Delivers more heard text while `holdsResponse` keeps the request open.
         private(set) var sendPartial: (@MainActor @Sendable (String) -> Void)?
         private(set) var uploads: [KeyboardLocalDictation.Upload] = []
@@ -1576,7 +1657,8 @@ struct KeyboardLocalDictationTests {
                 },
                 liveResultTimeout: liveResultTimeout,
                 availabilityLifetime: 0,
-                stopTail: stopTail
+                stopTail: stopTail,
+                stopWaitingAfter: stopWaitingAfter
             )
         }
 
@@ -1617,7 +1699,7 @@ struct KeyboardLocalDictationTests {
         override var shouldAutomaticallyForwardAppearanceMethods: Bool { false }
     }
 
-    private func withKeyboard(_ body: (LocalKeyboardController, Fixture) async throws -> Void) async throws {
+    private func withKeyboard(configure: (Fixture) -> Void = { _ in }, _ body: (LocalKeyboardController, Fixture) async throws -> Void) async throws {
         let keys = ["latestTranscript", "transcriptHistory"]
         let defaults = try #require(UserDefaults(suiteName: AppConstants.appGroup))
         let previous = keys.map { defaults.object(forKey: $0) }
@@ -1626,6 +1708,7 @@ struct KeyboardLocalDictationTests {
         UIView.setAnimationsEnabled(false)
 
         let fixture = Fixture()
+        configure(fixture)
         let controller = LocalKeyboardController()
         controller.environment = fixture.environment
         controller.proxy.testDocumentIdentifier = UUID()

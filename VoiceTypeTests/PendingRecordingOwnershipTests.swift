@@ -101,4 +101,44 @@ struct PendingRecordingOwnershipTests {
         #expect(FileManager.default.fileExists(atPath: retainedAudio.path))
         #expect(recorder.retryingTranscriptionID == nil)
     }
+
+    @Test func reconcileWithEmptyUserIDPreservesSavedRecordingsUntilProfileLoads() throws {
+        let saved = try seedRecording()
+        defer { try? FileManager.default.removeItem(at: saved.directory) }
+        let inboxDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("empty-uid-inbox-\(UUID().uuidString)", isDirectory: true)
+        let inbox = KeyboardClipInbox(directory: inboxDir)
+        defer { try? FileManager.default.removeItem(at: inboxDir) }
+        let clipID = UUID()
+        let clipSource = FileManager.default.temporaryDirectory.appendingPathComponent("clip-\(clipID).m4a")
+        try Data("keyboard clip bytes".utf8).write(to: clipSource)
+        _ = try inbox.store(audioAt: clipSource, clip: KeyboardClip(
+            requestID: clipID, userID: ownerID, duration: 5, createdAt: Date(),
+            context: .empty, state: .failed, updatedAt: Date()
+        ))
+
+        // Simulate reinstall: Keychain token exists, UserDefaults userID is empty.
+        let account = AccountStore()
+        defer { account.signOut() }
+        account.apply(auth: auth(userID: ownerID))
+        UserDefaults.standard.removeObject(forKey: "accountUserID")
+        let reinstalled = AccountStore()
+        #expect(reinstalled.isSignedIn)
+        #expect(reinstalled.userID.isEmpty)
+
+        let recorder = RecordingController(recoveryDirectory: saved.directory)
+        recorder.keyboardClipInbox = inbox
+        recorder.reconcileFailedTranscription(account: reinstalled)
+
+        // Nothing should be deleted while userID is still unknown.
+        #expect(!recorder.hasFailedTranscription)
+        #expect(FileManager.default.fileExists(atPath: try savedAudio(in: saved.directory).path))
+        #expect(inbox.clip(clipID) != nil)
+
+        // Once the profile loads, both the saved recording and keyboard clip appear.
+        reinstalled.apply(auth: auth(userID: ownerID))
+        recorder.reconcileFailedTranscription(account: reinstalled)
+        #expect(recorder.failedTranscriptions.count == 2)
+        #expect(recorder.failedTranscriptions.contains { $0.id == clipID })
+    }
 }

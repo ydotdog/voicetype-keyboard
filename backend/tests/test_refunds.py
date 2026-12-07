@@ -508,3 +508,95 @@ def test_sandbox_credit_for_everyone_ends_by_itself(tmp_path, monkeypatch):
         monkeypatch.setattr(main, "STOREKIT_SANDBOX_CREDIT_ALL_UNTIL", (today - timedelta(days=1)).isoformat())
         assert deliver_purchase(client, tester, sandbox(3)).json()["granted_usd_micros"] == 0
         assert client.get("/health/ready").json()["checks"]["sandbox_credit_for_everyone_until"] is None
+
+
+def test_account_deletion_does_not_reassign_refund_held_credit_to_another_pack(tmp_path, monkeypatch):
+    """A pack with an active CONSUMPTION_REQUEST hold keeps its reserved credit
+    when the account is deleted, so a newer spent pack cannot also report 100% unused."""
+    main = load_main(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: sent.append((tx, answer)) or True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        tx_a = purchase_payload(main, user, "tx-pack-a")
+        deliver_purchase(client, user, tx_a)
+        # Pack A gets a refund request and has its credit frozen (GRANT_FULL).
+        verified_event(main, monkeypatch, tx_a, kind="CONSUMPTION_REQUEST", notification_id="cr-a", signed_date=1000)
+        assert notify(client).status_code == 200
+        # User buys Pack B and spends all of Pack B.
+        tx_b = purchase_payload(main, user, "tx-pack-b")
+        deliver_purchase(client, user, tx_b)
+        spend(main, user, 990_000)
+        assert balance(client, user) == 0
+        # User deletes account before Apple sends REFUND for Pack A.
+        assert client.delete("/v1/account", headers=user["headers"]).status_code == 200
+        # Asking about Pack B after deletion must report 0 unused (DECLINE), not Pack A's held credit.
+        sent.clear()
+        verified_event(main, monkeypatch, tx_b, kind="CONSUMPTION_REQUEST", notification_id="cr-b", signed_date=2000)
+        assert notify(client).status_code == 200
+        assert sent == [("tx-pack-b", {"consumption_percentage": 100_000, "refund_preference": "DECLINE", "unused_usd_micros": 0})]
+        # Re-asking about Pack A after deletion still reports its held unused credit.
+        sent.clear()
+        verified_event(main, monkeypatch, tx_a, kind="CONSUMPTION_REQUEST", notification_id="cr-a-retry", signed_date=2100)
+        assert notify(client).status_code == 200
+        assert sent == [("tx-pack-a", {"consumption_percentage": 0, "refund_preference": "GRANT_FULL", "unused_usd_micros": 990_000})]
+
+
+def test_stale_consumption_request_after_refund_declined_does_not_freeze_credit(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: sent.append((tx, answer)) or True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        tx = purchase_payload(main, user, "tx-declined")
+        deliver_purchase(client, user, tx)
+        # REFUND_DECLINED arrives at T=2000 before a delayed CONSUMPTION_REQUEST from T=1000.
+        verified_event(main, monkeypatch, tx, kind="REFUND_DECLINED", notification_id="declined-1", signed_date=2000)
+        assert notify(client).status_code == 200
+        verified_event(main, monkeypatch, tx, kind="CONSUMPTION_REQUEST", notification_id="stale-cr-1", signed_date=1000)
+        assert notify(client).status_code == 200
+        # Must not freeze the user's credit or answer the stale request.
+        assert sent == []
+        assert balance(client, user) == 990_000
+        with main.db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM storekit_refund_holds").fetchone()[0] == 0
+
+
+def test_expired_reservation_is_not_counted_as_used_on_account_deletion(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        deliver_purchase(client, user, purchase_payload(main, user))
+        expired_at = (datetime.now(timezone.utc) - timedelta(seconds=main.CREDIT_RESERVATION_TTL_SECONDS + 60)).isoformat()
+        with main.db() as conn:
+            main.execute(conn, "INSERT INTO credit_reservations (id, user_id, amount_usd_micros, kind, created_at) "
+                         "VALUES (?, ?, ?, 'transcription', ?)",
+                         ("expired-hold", user["payload"]["user"]["id"], 500_000, expired_at))
+        assert client.delete("/v1/account", headers=user["headers"]).status_code == 200
+        with main.db() as conn:
+            assert conn.execute("SELECT unused_usd_micros FROM storekit_deleted_purchases").fetchone()[0] == 990_000
+
+
+def test_retryable_storekit_verification_failure_returns_503(tmp_path, monkeypatch):
+    main = load_production_main(tmp_path, monkeypatch)
+    main.STOREKIT_ACCEPTED_ENVIRONMENTS = "PRODUCTION,SANDBOX"
+    monkeypatch.setattr(main, "load_apple_root_certificates", lambda: [b"fake-root-cert"])
+    retryable = main.VerificationException(main.VerificationStatus.RETRYABLE_VERIFICATION_FAILURE)
+    wrong_env = main.VerificationException(main.VerificationStatus.INVALID_ENVIRONMENT)
+
+    class FakeVerifier:
+        def __init__(self, certs, online, env, bundle, app_id):
+            self.env = env
+        def verify_and_decode_signed_transaction(self, jws):
+            raise retryable if self.env == main.Environment.PRODUCTION else wrong_env
+        def verify_and_decode_notification(self, jws):
+            raise retryable if self.env == main.Environment.PRODUCTION else wrong_env
+
+    monkeypatch.setattr(main, "SignedDataVerifier", FakeVerifier)
+    with pytest.raises(main.HTTPException) as tx_err:
+        main.verify_storekit_payload(fake_jws({"environment": "Production"}))
+    assert tx_err.value.status_code == 503
+    with pytest.raises(main.HTTPException) as notif_err:
+        main.verify_storekit_notification(fake_jws({"notificationType": "REFUND"}))
+    assert notif_err.value.status_code == 503

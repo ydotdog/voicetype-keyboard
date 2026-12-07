@@ -296,6 +296,10 @@ final class KeyboardLocalDictation {
     /// there to retry. Nothing is typed when it arrives.
     func stopWaiting() {
         guard canStopWaiting else { return }
+        guard let clip, isStillAccount(of: clip) else {
+            conclude(.discarded)
+            return
+        }
         conclude(.failed("Stopped waiting — the text or the recording will be in History", keepsDraft: waitKeepsDraft))
     }
 
@@ -371,6 +375,10 @@ final class KeyboardLocalDictation {
         switch event {
         case let .started(sampleRate):
             guard phase == .starting, let clip else { return }
+            guard isStillAccount(of: clip) else {
+                abandon()
+                return
+            }
             do {
                 writer = try KeyboardClipWriter(url: clip.recordingURL, sampleRate: sampleRate)
             } catch {
@@ -563,6 +571,7 @@ final class KeyboardLocalDictation {
         // Drop the PCM converter now so only the session stays alive while
         // waiting for the result or falling back to upload.
         let liveSession = live?.session
+        let clipCreatedAt = clip.createdAt
         let upload = Upload(
             fileURL: fileURL, duration: duration, requestID: clip.requestID,
             credential: clip.credential, context: clip.context,
@@ -628,6 +637,7 @@ final class KeyboardLocalDictation {
                 }
                 outcome = !belongs || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .discarded : .transcript(text, as: upload.credential.userID)
             } catch {
+                let belongs = environment.account() == upload.credential.userID
                 if (error as? BackendClientError)?.isNoSpeech == true {
                     // Retrying a silent clip cannot help and would be paid for again.
                     inbox?.remove(upload.requestID)
@@ -635,7 +645,18 @@ final class KeyboardLocalDictation {
                         try? FileManager.default.removeItem(at: upload.fileURL)
                         environment.inbox?.removeJournal(upload.requestID)
                     }
-                    outcome = .noSpeech
+                    outcome = belongs ? .noSpeech : .discarded
+                } else if !belongs {
+                    // The account left while the request was in flight: do not
+                    // re-save its audio into the inbox, keep its live draft in
+                    // the field, or show its failure notice to another account.
+                    if isSaved {
+                        inbox?.update(upload.requestID, state: .failed)
+                    } else {
+                        try? FileManager.default.removeItem(at: upload.fileURL)
+                        environment.inbox?.removeJournal(upload.requestID)
+                    }
+                    outcome = .discarded
                 } else {
                     // A clip that could not be saved before it was sent is
                     // offered to the inbox once more: the request may have
@@ -647,7 +668,7 @@ final class KeyboardLocalDictation {
                     } else if let inbox = environment.inbox, (try? inbox.store(
                         audioAt: upload.fileURL, clip: KeyboardClip(
                             requestID: upload.requestID, userID: upload.credential.userID, duration: upload.duration,
-                            createdAt: Date(), context: upload.context, state: .failed, updatedAt: Date()
+                            createdAt: clipCreatedAt, context: upload.context, state: .failed, updatedAt: Date()
                         ))) != nil {
                         kept = true
                         environment.inbox?.removeJournal(upload.requestID)

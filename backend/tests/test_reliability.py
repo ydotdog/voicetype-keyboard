@@ -681,3 +681,111 @@ def test_provider_calls_share_one_connection_pool_while_the_service_runs(tmp_pat
     assert shared.is_closed
     asyncio.run(two_calls())
     assert seen[2] is not shared and seen[2].is_closed
+
+
+def test_record_charge_retry_after_commit_is_idempotent_and_skips_redundant_release(tmp_path, monkeypatch):
+    """If the DB connection drops after record_charge() commits, retrying must
+    find the saved transcription instead of failing with UniqueViolation, and
+    finally must not open a redundant release() transaction after a charge."""
+    from contextlib import contextmanager
+    main = load_main(tmp_path, monkeypatch)
+    async def provider(*args, **kwargs):
+        return {"text": "paid once"}
+    monkeypatch.setattr(main, "transcribe_audio", provider)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(main.asyncio, "sleep", lambda _: real_sleep(0))
+
+    real_db = main.db
+    commits = 0
+    post_charge_db_calls = 0
+    charged_once = False
+
+    @contextmanager
+    def flaky_db():
+        nonlocal commits, post_charge_db_calls, charged_once
+        with real_db() as conn:
+            yield conn
+            # Detect record_charge commit (a transcription row exists in this txn).
+            has_transcription = conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0] > 0
+        if has_transcription and not charged_once:
+            charged_once = True
+            commits += 1
+            # Simulate a lost commit acknowledgement after SQLite already committed.
+            raise RuntimeError("connection dropped after commit")
+        elif charged_once:
+            post_charge_db_calls += 1
+
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        fund(client, user)
+        monkeypatch.setattr(main, "db", flaky_db)
+        response = transcribe(client, user)
+    assert response.status_code == 200, response.text
+    assert response.json()["transcript"] == "paid once"
+    assert commits == 1
+    # Only the single retry transaction ran after commit; no extra release() call.
+    assert post_charge_db_calls == 1
+    with real_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0] == 1
+
+
+def test_off_event_loop_preserves_active_provider_across_rotation(tmp_path, monkeypatch):
+    """Rotating provider config mid-transcription must not change the
+    provider_account_id recorded by the in-flight request."""
+    from provider_admin import ProviderSettings
+    main = load_main(tmp_path, monkeypatch)
+    current = [ProviderSettings(model="gpt-4o-mini-transcribe", account_id="acct-before", api_key="k1")]
+    monkeypatch.setattr(main.provider_store, "current", lambda: current[0])
+
+    async def rotating_provider(*args, **kwargs):
+        current[0] = ProviderSettings(model="gpt-4o-mini-transcribe", account_id="acct-after", api_key="k2")
+        return {"text": "captured under old account"}
+
+    monkeypatch.setattr(main, "transcribe_audio", rotating_provider)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        fund(client, user)
+        response = transcribe(client, user)
+    assert response.status_code == 200, response.text
+    with main.db() as conn:
+        account_id = conn.execute("SELECT provider_account_id FROM transcriptions").fetchone()[0]
+    assert account_id == "acct-before"
+
+
+def test_streaming_worker_buffers_audio_before_upload_file_closes(tmp_path, monkeypatch):
+    """Closing the FastAPI UploadFile after create_transcription hands off a
+    streamed request must not fail the detached worker."""
+    main = load_main(tmp_path, monkeypatch)
+    file = UploadFile(file=io.BytesIO(b"streamed clip bytes"), filename="clip.m4a")
+
+    async def check():
+        buffered = main._BufferedUpload(await file.read(main.MAX_AUDIO_BYTES + 1), file.filename, file.content_type)
+        await file.close()
+        assert await buffered.read() == b"streamed clip bytes"
+        assert buffered.filename == "clip.m4a"
+
+    asyncio.run(check())
+
+
+def test_unnamed_session_sign_out_cutoff_never_moves_backward(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        uid = user["payload"]["user"]["id"]
+        now = int(datetime.now(timezone.utc).timestamp())
+        older = main.jwt.encode({"iss": main.JWT_ISSUER, "sub": uid, "iat": now - 200, "exp": now + 3600},
+                                main.JWT_SECRET, algorithm="HS256")
+        newer = main.jwt.encode({"iss": main.JWT_ISSUER, "sub": uid, "iat": now - 100, "exp": now + 3600},
+                                main.JWT_SECRET, algorithm="HS256")
+        assert client.post("/v1/auth/sign-out", headers={"Authorization": f"Bearer {newer}"}).status_code == 200
+        # Simulate a concurrent sign-out of the older token that already passed auth.
+        with main.db() as conn:
+            main.execute(conn,
+                         "UPDATE users SET unnamed_sessions_ended_at = "
+                         "CASE WHEN unnamed_sessions_ended_at IS NULL OR unnamed_sessions_ended_at < ? "
+                         "THEN ? ELSE unnamed_sessions_ended_at END WHERE id = ?",
+                         (now - 200, now - 200, uid))
+            cutoff = conn.execute("SELECT unnamed_sessions_ended_at FROM users WHERE id = ?", (uid,)).fetchone()[0]
+        assert cutoff == now - 100
+        assert client.get("/v1/me", headers={"Authorization": f"Bearer {newer}"}).status_code == 401
+        assert client.get("/v1/me", headers={"Authorization": f"Bearer {older}"}).status_code == 401

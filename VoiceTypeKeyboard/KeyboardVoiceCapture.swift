@@ -72,6 +72,7 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         startTimer = timer(after: Self.startTimeout) { capture in
             guard capture.generation == generation, capture.isActive, !capture.hasStarted else { return }
             capture.run("cancel()")
+            capture.discardWebView()
             capture.fail(unavailable: true, message: "Timeout: the microphone did not start")
         }
         if pageLoaded { run("start(\(generation))") }
@@ -205,7 +206,9 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         case "error":
             // Refused or missing before the first sample means this route does
             // not work here. A failure mid-recording is just a lost recording.
-            fail(unavailable: !hasStarted, message: message["message"] as? String ?? "Error")
+            let unavailable = !hasStarted
+            if unavailable { discardWebView() }
+            fail(unavailable: unavailable, message: message["message"] as? String ?? "Error")
         default:
             break
         }
@@ -222,8 +225,14 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
     ) {
         // Only this keyboard's own page, and only the microphone. The user
         // already granted VoiceType the microphone; a second prompt could not
-        // even be shown inside a keyboard.
-        decisionHandler(type == .microphone && frame.isMainFrame && isActive ? .grant : .deny)
+        // even be shown inside a keyboard. If the recording was already
+        // cancelled, discard the WebView so WebKit does not cache `.deny` for
+        // the next recording.
+        let grant = type == .microphone && frame.isMainFrame && isActive
+        decisionHandler(grant ? .grant : .deny)
+        if !grant && type == .microphone && frame.isMainFrame {
+            discardWebView()
+        }
     }
 
     // MARK: WKNavigationDelegate
@@ -287,11 +296,17 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw { name: 'NotSupportedError', message: 'no microphone access' };
         var s = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
         if (gen !== id) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
-        stream = s;
         var AC = window.AudioContext || window.webkitAudioContext;
-        try { ctx = new AC({ sampleRate: 16000 }); } catch (e) { ctx = new AC(); }
-        await ctx.resume();
-        if (gen !== id) { release(); return; }
+        var c;
+        try { c = new AC({ sampleRate: 16000 }); } catch (e) { c = new AC(); }
+        await c.resume();
+        if (gen !== id) {
+          s.getTracks().forEach(function (t) { t.stop(); });
+          try { c.close(); } catch (e) {}
+          return;
+        }
+        stream = s;
+        ctx = c;
         src = ctx.createMediaStreamSource(s);
         node = ctx.createScriptProcessor(ctx.sampleRate > 24000 ? 1024 : 512, 1, 1);
         mute = ctx.createGain(); mute.gain.value = 0;

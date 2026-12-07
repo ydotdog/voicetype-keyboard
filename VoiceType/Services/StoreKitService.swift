@@ -107,11 +107,15 @@ final class StoreKitService: ObservableObject {
                 }
                 try await submit(verification, account: account)
             case .pending:
-                statusMessage = "Your purchase is awaiting App Store approval. Credit will be checked when the purchase completes."
+                if account.matchesSession(purchaseSession, token: purchaseToken) {
+                    statusMessage = "Your purchase is awaiting App Store approval. Credit will be checked when the purchase completes."
+                }
             case .userCancelled:
                 break
             @unknown default:
-                statusMessage = "The App Store has not completed this purchase. Check purchases again later."
+                if account.matchesSession(purchaseSession, token: purchaseToken) {
+                    statusMessage = "The App Store has not completed this purchase. Check purchases again later."
+                }
             }
         } catch {
             if account.matchesSession(purchaseSession, token: purchaseToken), !Task.isCancelled {
@@ -144,10 +148,14 @@ final class StoreKitService: ObservableObject {
         await syncCoordinator.run(sessionID: syncSession) { [weak self, weak account] in
             guard let self, let account,
                   account.matchesSession(syncSession, token: syncToken) else { return }
-            self.errorMessage = nil
+            var sawUnfinished = false
             var firstFailure: String?
             for await verification in Transaction.unfinished {
                 guard account.matchesSession(syncSession, token: syncToken), !Task.isCancelled else { return }
+                if !sawUnfinished {
+                    sawUnfinished = true
+                    self.errorMessage = nil
+                }
                 do {
                     try await self.submit(verification, account: account)
                 } catch {
@@ -198,7 +206,7 @@ final class StoreKitService: ObservableObject {
         guard account.matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
         await account.refresh()
         guard account.matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
-        if errorMessage == nil, account.errorMessage == nil {
+        if errorMessage == nil, account.errorMessage == nil, statusMessage == nil {
             statusMessage = "Purchase check finished."
         }
     }

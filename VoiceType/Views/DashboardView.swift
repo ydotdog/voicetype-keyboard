@@ -16,95 +16,114 @@ struct DashboardView: View {
     @State private var toastDismissID = UUID()
 
     var body: some View {
-        Group {
-            ZStack(alignment: .bottom) {
-                AppTheme.background.ignoresSafeArea()
-
-                if !account.isSignedIn {
-                    SignInScreen()
-                        .environmentObject(account)
-                } else if onboarding.presentation == .firstRun {
-                    OnboardingFlowView(onboarding: onboarding, account: account, store: store, recorder: recorder)
-                        .transition(.opacity)
-                } else {
-                    signedInContent
-                        .transition(.opacity)
-                }
-            }
-            .animation(.snappy, value: onboarding.presentation == .firstRun)
-            .sheet(isPresented: isChecklistPresented) {
-                SetupChecklistView(
-                    snapshot: onboarding.snapshot,
-                    balanceText: account.balanceText,
-                    allowMicrophone: { Task { await recorder.requestMicrophoneAccess() } },
-                    addCredit: {
-                        onboarding.finish()
-                        selectedTab = .credit
-                    },
-                    close: onboarding.finish
-                )
-            }
-            // Before the first frame, so someone who left the guide half way
-            // comes back to it rather than to a flash of the tabs.
-            .onAppear {
-                guard account.isSignedIn else { return }
-                syncOnboarding()
-                onboarding.sessionBegan(userID: account.userID, justSignedIn: false)
-            }
-            // The tabs show the toast themselves, inside each tab's safe area.
-            .toast(showsTabs ? nil : toastMessage, bottomPadding: 26)
-            .task {
-                await initialLoad()
-            }
-            .onChange(of: appState.homeRequestID, initial: true) { _, requestID in
-                guard requestID != nil else { return }
-                showHome()
-            }
-            .task(id: appState.keyboardSetupRequestID) {
-                handleKeyboardSetupRequest()
-            }
-            .onChange(of: account.sessionID) { _, _ in
-                store.accountDidChange()
-                recorder.cancel(discardFailed: account.shouldDiscardPendingRecording)
-                recorder.reconcileFailedTranscription(account: account)
-                recorder.refreshLatest()
-                transcriptHistory = []
-                selectedTab = .home
-                if account.isSignedIn {
-                    syncOnboarding()
-                    onboarding.sessionBegan(userID: account.userID, justSignedIn: true)
-                    Task { await signedInLoad() }
-                } else {
-                    onboarding.sessionEnded()
-                }
+        rootContent
+            .onChange(of: account.sessionID) { _, _ in handleSessionChange() }
+            .onChange(of: account.userID) { oldUserID, newUserID in
+                handleUserIDLoaded(from: oldUserID, to: newUserID)
             }
             .onChange(of: recorder.microphoneAccess) { _, _ in syncOnboarding() }
             .onChange(of: account.balanceUSDMicros) { _, _ in syncOnboarding() }
             .onChange(of: account.hasLoadedBalance) { _, _ in syncOnboarding() }
             .onChange(of: transcriptHistory.count) { _, _ in syncOnboarding() }
-            .onChange(of: scenePhase) { _, phase in
-                guard phase == .active else { return }
-                recorder.refreshMicrophoneAccess()
-                // Coming back from Settings: the keyboard may be on now.
-                syncOnboarding()
-                Task {
-                    await account.refresh()
-                    await store.syncUnfinishedTransactions(account: account)
-                    // Picks up clips the keyboard recorded and could not finish.
-                    recorder.reconcileFailedTranscription(account: account)
-                    recorder.refreshLatest()
-                    refreshHistory()
-                }
+            .onChange(of: scenePhase) { _, phase in handleScenePhase(phase) }
+            .onChange(of: recorder.lastTranscript) { _, _ in refreshHistory() }
+            .onChange(of: recorder.failedTranscriptions.map(\.id)) { _, _ in refreshHistory() }
+            .onChange(of: recorder.retryingTranscriptionID) { _, _ in refreshHistory() }
+    }
+
+    private var rootContent: some View {
+        ZStack(alignment: .bottom) {
+            AppTheme.background.ignoresSafeArea()
+
+            if !account.isSignedIn {
+                SignInScreen()
+                    .environmentObject(account)
+            } else if onboarding.presentation == .firstRun {
+                OnboardingFlowView(onboarding: onboarding, account: account, store: store, recorder: recorder)
+                    .transition(.opacity)
+            } else {
+                signedInContent
+                    .transition(.opacity)
             }
-            .onChange(of: recorder.lastTranscript) { _, _ in
-                refreshHistory()
-            }
-            .onChange(of: recorder.failedTranscriptions.map(\.id)) { _, _ in
-                refreshHistory()
-            }
-            .onChange(of: recorder.retryingTranscriptionID) { _, _ in
-                refreshHistory()
-            }
+        }
+        .animation(.snappy, value: onboarding.presentation == .firstRun)
+        .sheet(isPresented: isChecklistPresented) {
+            SetupChecklistView(
+                snapshot: onboarding.snapshot,
+                balanceText: account.balanceText,
+                allowMicrophone: { Task { await recorder.requestMicrophoneAccess() } },
+                addCredit: {
+                    onboarding.finish()
+                    selectedTab = .credit
+                },
+                close: onboarding.finish
+            )
+        }
+        // Before the first frame, so someone who left the guide half way
+        // comes back to it rather than to a flash of the tabs.
+        .onAppear {
+            guard account.isSignedIn else { return }
+            syncOnboarding()
+            onboarding.sessionBegan(userID: account.userID, justSignedIn: false)
+        }
+        // The tabs show the toast themselves, inside each tab's safe area.
+        .toast(showsTabs ? nil : toastMessage, bottomPadding: 26)
+        .task {
+            await initialLoad()
+        }
+        .onChange(of: appState.homeRequestID, initial: true) { _, requestID in
+            guard requestID != nil else { return }
+            showHome()
+        }
+        .task(id: appState.keyboardSetupRequestID) {
+            handleKeyboardSetupRequest()
+        }
+    }
+
+    private func handleSessionChange() {
+        store.accountDidChange()
+        recorder.cancel(discardFailed: account.shouldDiscardPendingRecording)
+        recorder.reconcileFailedTranscription(account: account)
+        recorder.refreshLatest()
+        refreshHistory()
+        selectedTab = .home
+        if account.isSignedIn {
+            syncOnboarding()
+            onboarding.sessionBegan(userID: account.userID, justSignedIn: true)
+            Task { await signedInLoad() }
+        } else {
+            onboarding.sessionEnded()
+        }
+    }
+
+    private func handleUserIDLoaded(from oldUserID: String, to newUserID: String) {
+        guard oldUserID.isEmpty, !newUserID.isEmpty, account.isSignedIn else { return }
+        // After a reinstall, Keychain keeps the token while UserDefaults
+        // starts empty; start onboarding and adopt clips once `/v1/me`
+        // loads the account ID.
+        syncOnboarding()
+        onboarding.sessionBegan(userID: newUserID, justSignedIn: false)
+        recorder.reconcileFailedTranscription(account: account)
+        recorder.refreshLatest()
+        refreshHistory()
+    }
+
+    private func handleScenePhase(_ phase: ScenePhase) {
+        guard phase == .active else { return }
+        recorder.refreshMicrophoneAccess()
+        // Coming back from Settings: the keyboard may be on now.
+        syncOnboarding()
+        // Surface clips and transcripts saved by the keyboard right away,
+        // without waiting on network refreshes.
+        recorder.reconcileFailedTranscription(account: account)
+        recorder.refreshLatest()
+        refreshHistory()
+        Task {
+            await account.refresh()
+            await store.syncUnfinishedTransactions(account: account)
+            recorder.reconcileFailedTranscription(account: account)
+            recorder.refreshLatest()
+            refreshHistory()
         }
     }
 
@@ -370,6 +389,7 @@ struct SignInScreen: View {
     }
 
     private func handle(_ result: Result<ASAuthorization, Error>) async {
+        guard !account.isSignedIn else { return }
         account.errorMessage = nil
 
         switch result {
@@ -446,6 +466,7 @@ private struct AppleSignInControl: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ASAuthorizationAppleIDButton, context: Context) {
+        uiView.isEnabled = context.environment.isEnabled
         context.coordinator.onRequest = onRequest
         context.coordinator.onCompletion = onCompletion
     }
@@ -465,7 +486,7 @@ private struct AppleSignInControl: UIViewRepresentable {
         }
 
         @objc func startSignIn() {
-            guard authorizationController == nil else { return }
+            guard authorizationController == nil, signInButton?.isEnabled != false else { return }
             onRequest()
             UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.85)
 
@@ -1304,9 +1325,11 @@ struct SettingsScreen: View {
                 Button { sheet = .dictation } label: {
                     Label("Languages & vocabulary", systemImage: "character.bubble")
                 }
+                .disabled(account.userID.isEmpty)
                 Button { sheet = .model } label: {
                     Label("Transcription mode & model", systemImage: "waveform")
                 }
+                .disabled(account.userID.isEmpty)
                 Button(action: openKeyboardSetup) {
                     Label("Set up VoiceType keyboard", systemImage: "keyboard")
                 }

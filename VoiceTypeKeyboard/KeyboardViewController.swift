@@ -56,10 +56,16 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private var liveTextFollowsField = true
     /// The field has shown this clip's text before the cursor at least once.
     private var liveTextSeenInField = false
-    /// When a press on the main control started a clip. A press held past
+    /// State of a finger press on the main control. A press held past
     /// `holdToTalkThreshold` ends the clip on release; a quick tap leaves it
-    /// recording until the next tap.
-    private var pressStartedClipAt: TimeInterval?
+    /// recording until the next tap. If the clip fails before the finger lifts,
+    /// lifting must not start a second clip or erase the failure notice.
+    private enum ActionPress: Equatable {
+        case none
+        case startedClip(TimeInterval)
+        case endedWhileHeld
+    }
+    private var actionPress: ActionPress = .none
     var holdToTalkThreshold: TimeInterval = 0.4
     private var keyboardHeightConstraint: NSLayoutConstraint?
     private var helperHeightConstraint: NSLayoutConstraint?
@@ -145,6 +151,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        if !liveText.isEmpty, !(textDocumentProxy.documentContextBeforeInput ?? "").isEmpty {
+            liveTextSeenInField = true
+        }
         refreshKeyboardState()
         updateTypingShift()
     }
@@ -177,7 +186,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         stopDeleteRepeat()
         stopRefreshing()
         resetWaveform()
-        pressStartedClipAt = nil
+        actionPress = .none
         localInsertionDocumentIdentifier = nil
         localDictation?.keyboardWillDisappear()
     }
@@ -875,6 +884,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             showsPaste: clipboardHasText,
             notice: actionNotice?.text,
             localPhase: localPhase,
+            canStopWaiting: localDictation?.canStopWaiting == true,
             dictatesLocally: dictatesLocally
         )
         guard force || uiState != renderedUIState else { return }
@@ -903,9 +913,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         bottomRow.isHidden = typing
         actionControl.isHidden = microphoneOff || typing
         let needsDocument = dictatesLocally && localPhase == .idle
-        let isBusy = localPhase == .transcribing && localDictation?.canStopWaiting != true
+        let isBusy = localPhase == .transcribing && !uiState.canStopWaiting
         // A finger still holding the control must be able to let go of it.
-        actionControl.isEnabled = pressStartedClipAt != nil
+        actionControl.isEnabled = actionPress != .none
             || (!isBusy && (!needsDocument || hasDocumentContext) && !microphoneOff)
         returnButton.isEnabled = hasDocumentContext
         deleteButton.isEnabled = hasDocumentContext
@@ -954,7 +964,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     /// provider revises it; the final, corrected text replaces it. The strip
     /// above the keys shows it only when the field cannot take it.
     private func updatePartialPreview() {
-        var text = localPhase != .idle ? localDictation?.partialText ?? "" : ""
+        var text = hasFullAccess && localPhase != .idle ? localDictation?.partialText ?? "" : ""
         let target = localInsertionDocumentIdentifier
         if !text.isEmpty, hasFullAccess, let target, target == activeDocumentIdentifier,
            target == visibleDocumentIdentifier(),
@@ -1022,6 +1032,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         for _ in 0..<(previous.count - shared) { textDocumentProxy.deleteBackward() }
         let addition = String(text.dropFirst(shared))
         if !addition.isEmpty { textDocumentProxy.insertText(addition) }
+        if !liveText.isEmpty, !(textDocumentProxy.documentContextBeforeInput ?? "").isEmpty {
+            liveTextSeenInField = true
+        }
         return true
     }
 
@@ -1043,7 +1056,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         showsWave: Bool = false
     ) {
         actionControl.backgroundColor = palette.keySurface
-        actionControl.layer.borderColor = tintColor.withAlphaComponent(0.22).cgColor
+        actionControl.layer.borderColor = tintColor.resolvedColor(with: traitCollection).withAlphaComponent(0.22).cgColor
         actionControl.layer.borderWidth = 1
         actionControl.accessibilityLabel = accessibilityLabel
         if showsWave {
@@ -1088,12 +1101,14 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     /// Pressing starts a clip straight away, so holding the control and
     /// letting go dictates in one gesture. A quick tap still toggles.
     @objc private func actionPressed() {
-        pressStartedClipAt = nil
+        actionPress = .none
         updateDocumentContext()
         guard localPhase == .idle, dictatesLocally else { return }
         noticeClearTask?.cancel()
         actionNotice = nil
-        if startClip() { pressStartedClipAt = ProcessInfo.processInfo.systemUptime }
+        if startClip() {
+            actionPress = localPhase == .idle ? .endedWhileHeld : .startedClip(ProcessInfo.processInfo.systemUptime)
+        }
         updateUI()
     }
 
@@ -1106,17 +1121,21 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func actionReleased(inside: Bool) {
-        guard let startedAt = pressStartedClipAt else {
+        switch actionPress {
+        case .none:
             // No press began a clip: a tap that stops one, an accessibility
             // activation, or a state where there is nothing to start.
             if inside { actionTapped() }
-            return
+        case .endedWhileHeld:
+            actionPress = .none
+            updateUI(force: true)
+        case let .startedClip(startedAt):
+            actionPress = .none
+            if ProcessInfo.processInfo.systemUptime - startedAt >= holdToTalkThreshold {
+                stopClip()
+            }
+            updateUI(force: true)
         }
-        pressStartedClipAt = nil
-        if ProcessInfo.processInfo.systemUptime - startedAt >= holdToTalkThreshold {
-            stopClip()
-        }
-        updateUI(force: true)
     }
 
     @discardableResult
@@ -1139,7 +1158,9 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private func finishLocalClip(_ outcome: KeyboardLocalDictation.Outcome) {
         let target = localInsertionDocumentIdentifier
         localInsertionDocumentIdentifier = nil
-        pressStartedClipAt = nil
+        if case .startedClip = actionPress {
+            actionPress = .endedWhileHeld
+        }
         let canEditTargetField = hasFullAccess && target != nil
             && visibleDocumentIdentifier() == target && activeDocumentIdentifier == target
         switch outcome {
@@ -1352,6 +1373,7 @@ private struct KeyboardUIState: Equatable {
     let showsPaste: Bool
     let notice: String?
     let localPhase: KeyboardLocalDictation.Phase
+    let canStopWaiting: Bool
     let dictatesLocally: Bool
 }
 

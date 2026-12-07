@@ -333,13 +333,20 @@ class RealtimeRelay:
         self.committed_at = 0.0
         self.last_partial: tuple[str, bool] = ("", False)
         self.last_partial_at = 0.0
+        self._stop_error: Optional[RealtimeError] = None
 
     @property
     def forwarded_seconds(self) -> float:
         return self.forwarded_bytes / BYTES_PER_SECOND
 
     def stop(self, error: RealtimeError) -> None:
+        if self._stop_error is None:
+            self._stop_error = error
         self.inbox.put_nowait(("error", error))
+
+    def _check_stopped(self) -> None:
+        if self._stop_error is not None:
+            raise self._stop_error
 
     async def run(self) -> RelayResult:
         tasks = [asyncio.ensure_future(self._read_client()), asyncio.ensure_future(self._run_upstream())]
@@ -408,14 +415,17 @@ class RealtimeRelay:
 
     async def _relay(self) -> RelayResult:
         while True:
+            self._check_stopped()
             deadline, expired = self._next_deadline()
             try:
                 kind, value = await asyncio.wait_for(self.inbox.get(), max(0.0, deadline - time.monotonic()))
             except asyncio.TimeoutError:
+                self._check_stopped()
                 if expired is not None:
                     raise expired()
                 await self._send_partial()
                 continue
+            self._check_stopped()
             if kind == "client":
                 await self._on_client(value)
             elif kind == "upstream":
@@ -498,7 +508,9 @@ class RealtimeRelay:
         self.pending_bytes += len(frame)
 
     async def _forward(self, frame: bytes) -> None:
+        self._check_stopped()
         await self.reserve((self.forwarded_bytes + len(frame)) / BYTES_PER_SECOND)
+        self._check_stopped()
         end_turn = self.detector.feed(frame)
         await self._send_upstream({"type": "input_audio_buffer.append", "audio": base64.b64encode(frame).decode("ascii")})
         self.forwarded_bytes += len(frame)
@@ -527,6 +539,7 @@ class RealtimeRelay:
             await self._final_commit()
 
     async def _final_commit(self) -> None:
+        self._check_stopped()
         self.final_commit_sent = True
         tail = self.detector.turn_seconds
         if (self.detector.tail_has_sound or self.text.open_item_has_text()
@@ -538,10 +551,12 @@ class RealtimeRelay:
             self.detector.reset_turn()
 
     async def _become_ready(self) -> None:
+        self._check_stopped()
         self.ready = True
         await self._send_client({"type": "ready", **self.ready_payload})
         frames, self.pending, self.pending_bytes = self.pending, [], 0
         for frame in frames:
+            self._check_stopped()
             await self._forward(frame)
         if self.committed:
             await self._final_commit()
