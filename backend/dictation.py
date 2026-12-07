@@ -102,7 +102,7 @@ def converter(script):
 
 def normalize_transcript(text, languages=()):
     script = next((x for x in languages if x.startswith("zh-")), None)
-    if not HAN.search(text) or OTHER_CJK.search(text) and not script:
+    if not HAN.search(text):
         return text
     if languages and not script:
         return text

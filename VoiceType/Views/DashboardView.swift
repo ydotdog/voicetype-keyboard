@@ -179,6 +179,8 @@ struct DashboardView: View {
             .background(AppTheme.background)
             .refreshable {
                 await account.refresh()
+                recorder.reconcileFailedTranscription(account: account)
+                recorder.refreshLatest()
                 refreshHistory()
             }
             // Inside the tab, so the toast clears the tab bar wherever the

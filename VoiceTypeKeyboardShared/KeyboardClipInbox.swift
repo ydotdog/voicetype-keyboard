@@ -34,6 +34,7 @@ struct KeyboardClipInbox: Sendable {
     var read: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
     /// Writes a clip's record. Tests replace it to act between the steps of `store`.
     var writeRecord: @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+    var beforeMovingIn: @Sendable () -> Void = {}
     /// Marks a folder as not to be backed up. Tests replace it to make it fail.
     var excludeFromBackup: @Sendable (URL) throws -> Void = { url in
         var url = url
@@ -96,8 +97,8 @@ struct KeyboardClipInbox: Sendable {
             // The app may have swept between the two steps.
             try files.createDirectory(at: staged, withIntermediateDirectories: true)
             try files.moveItem(at: source, to: staged.appendingPathComponent("audio.m4a"))
-            try? files.removeItem(at: folder)
-            try files.moveItem(at: staged, to: folder)
+            beforeMovingIn()
+            try moveIn(staged, to: folder, id: clip.requestID)
         } catch {
             // Already moved in by a recovery pass: the clip is safe.
             if case .clip = record(in: folder), isPresent(audioURL(for: clip.requestID)) == true {
@@ -109,6 +110,28 @@ struct KeyboardClipInbox: Sendable {
             throw error
         }
         return audioURL(for: clip.requestID)
+    }
+
+    private var replaced: URL {
+        directory.deletingLastPathComponent().appendingPathComponent(directory.lastPathComponent + ".replaced", isDirectory: true)
+    }
+
+    private func moveIn(_ staged: URL, to folder: URL, id: UUID) throws {
+        let files = FileManager.default
+        let aside = replaced.appendingPathComponent(id.uuidString, isDirectory: true)
+        try? files.removeItem(at: aside)
+        if isPresent(folder) != false {
+            try files.createDirectory(at: replaced, withIntermediateDirectories: true)
+            try files.moveItem(at: folder, to: aside)
+        }
+        do {
+            try files.moveItem(at: staged, to: folder)
+        } catch {
+            if isPresent(folder) == false { try? files.moveItem(at: aside, to: folder) }
+            try? files.removeItem(at: aside)
+            throw error
+        }
+        try? files.removeItem(at: aside)
     }
 
     func clip(_ id: UUID) -> KeyboardClip? {
@@ -132,6 +155,7 @@ struct KeyboardClipInbox: Sendable {
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.removeItem(at: staging)
         try? FileManager.default.removeItem(at: journals)
+        try? FileManager.default.removeItem(at: replaced)
     }
 
     // MARK: Recordings in progress
@@ -191,8 +215,10 @@ struct KeyboardClipInbox: Sendable {
     /// Turns the audio of clips whose keyboard was ended while recording into
     /// saved clips the app offers in History, under the clip's request ID.
     /// A recording still being written is left alone.
-    func recoverJournals(at now: Date = Date()) {
+    @discardableResult
+    func recoverJournals(at now: Date = Date()) -> Int {
         let files = FileManager.default
+        var recovered = 0
         for folder in folders(in: journals) {
             guard let id = UUID(uuidString: folder.lastPathComponent) else {
                 try? files.removeItem(at: folder)
@@ -232,8 +258,10 @@ struct KeyboardClipInbox: Sendable {
                                     state: .failed, updatedAt: now)
             if (try? store(audioAt: encoded, clip: clip)) != nil {
                 try? files.removeItem(at: folder)
+                recovered += 1
             }
         }
+        return recovered
     }
 
     /// Shorter than this, a clip is not sent: the keyboard drops it too.

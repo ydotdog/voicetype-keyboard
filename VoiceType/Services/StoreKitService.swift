@@ -180,8 +180,12 @@ final class StoreKitService: ObservableObject {
         }
         await syncUnfinishedTransactions(account: account)
         for await verification in Transaction.unfinished {
-            if case let .verified(transaction) = verification,
-               transaction.appAccountToken == mine, transaction.revocationDate == nil {
+            let transaction = verification.unsafePayloadValue
+            if StoreKitTransactionPolicy.holdsDeletion(
+                transactionAccount: transaction.appAccountToken,
+                account: mine,
+                isRevoked: transaction.revocationDate != nil
+            ) {
                 return "A purchase hasn't been added to your credit yet. Connect to the internet and try again, so it isn't lost."
             }
         }
@@ -276,6 +280,10 @@ final class StoreKitService: ObservableObject {
 }
 
 enum StoreKitTransactionPolicy {
+    static func holdsDeletion(transactionAccount: UUID?, account: UUID, isRevoked: Bool) -> Bool {
+        transactionAccount == account && !isRevoked
+    }
+
     static func canCredit(productID: String, transactionAccount: UUID?, signedInAccount: UUID?, isRevoked: Bool) -> Bool {
         guard ProductIDs.all.contains(productID), !isRevoked,
               let transactionAccount, let signedInAccount else { return false }

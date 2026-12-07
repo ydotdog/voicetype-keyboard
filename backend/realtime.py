@@ -213,7 +213,8 @@ class PauseDetector:
 def _is_cjk(ch: str) -> bool:
     code = ord(ch)
     return (0x3000 <= code <= 0x30FF or 0x3400 <= code <= 0x4DBF or 0x4E00 <= code <= 0x9FFF
-            or 0xF900 <= code <= 0xFAFF or 0xFF00 <= code <= 0xFFEF)
+            or 0xF900 <= code <= 0xFAFF or 0xFF00 <= code <= 0xFFEF
+            or 0x20000 <= code <= 0x3FFFF)
 
 
 def join_turns(pieces: list[str]) -> str:
@@ -252,6 +253,8 @@ class TranscriptAssembler:
             self.order.append(item)
 
     def committed(self, item: Optional[str]) -> None:
+        if item is not None and item in self.committed_items:
+            return
         self.acks += 1
         if item is not None:
             self._see(item)
@@ -266,6 +269,8 @@ class TranscriptAssembler:
         self.version += 1
 
     def completed(self, item: str, transcript: str, seconds: float) -> None:
+        if item and item in self.finished:
+            return
         self._see(item)
         self.finished[item] = transcript
         self.usage_seconds = min(self.usage_seconds + seconds, float(MAX_AUDIO_SECONDS))

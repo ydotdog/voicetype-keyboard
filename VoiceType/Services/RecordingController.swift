@@ -39,6 +39,8 @@ final class RecordingController: NSObject, ObservableObject {
     private lazy var recoveryQueue = RecordingRecoveryQueue(directory: failedRecordingDirectory)
     /// Where the keyboard leaves clips it recorded.
     var keyboardClipInbox: KeyboardClipInbox? = .shared
+    var recoverJournals: @Sendable (KeyboardClipInbox) -> Int = { $0.recoverJournals() }
+    private var journalRecovery: Task<Void, Never>?
     private weak var recoveryAccount: AccountStore?
     private var recoverySessionID: UUID?
     private var historyRetryTask: Task<Void, Never>?
@@ -121,9 +123,9 @@ final class RecordingController: NSObject, ObservableObject {
             cancelHistoryRetry()
         }
         guard account.isSignedIn else {
-            if account.shouldDiscardPendingRecording {
-                discardAllFailedTranscriptions()
+            if account.shouldDiscardPendingRecording, discardAllFailedTranscriptions() {
                 keyboardClipInbox?.removeAll()
+                account.pendingRecordingDiscarded()
             }
             publishFailedTranscriptions()
             return
@@ -146,7 +148,7 @@ final class RecordingController: NSObject, ObservableObject {
     func cancel(discardFailed: Bool = true) {
         retryErrorMessage = nil
         if discardFailed, let account = recoveryAccount, !account.isSignedIn, account.shouldDiscardPendingRecording {
-            discardAllFailedTranscriptions()
+            _ = discardAllFailedTranscriptions()
         }
         if let account = historyRetryAccount, let sessionID = historyRetrySessionID,
            !account.matchesSession(sessionID, token: historyRetryToken) { cancelHistoryRetry() }
@@ -162,9 +164,7 @@ final class RecordingController: NSObject, ObservableObject {
     /// recordings in History, where a retry reuses the clip's request ID.
     private func adoptKeyboardClips(userID: String) {
         guard !userID.isEmpty, let inbox = keyboardClipInbox else { return }
-        // A keyboard iOS ended while it recorded left its audio as it was
-        // heard; it becomes a saved clip like any other.
-        inbox.recoverJournals()
+        recoverJournalsInBackground(inbox)
         inbox.sweep()
         for clip in inbox.clips() where clip.userID != userID { inbox.remove(clip.requestID) }
         for clip in inbox.abandoned() where clip.userID == userID {
@@ -173,6 +173,19 @@ final class RecordingController: NSObject, ObservableObject {
                 requestID: clip.requestID, userID: clip.userID, createdAt: clip.createdAt, context: clip.context
             )
             if recoveryQueue.save(recording) { inbox.remove(clip.requestID) }
+        }
+    }
+
+    private func recoverJournalsInBackground(_ inbox: KeyboardClipInbox) {
+        guard journalRecovery == nil, !inbox.journalIDs().isEmpty else { return }
+        let recover = recoverJournals
+        journalRecovery = Task { [weak self] in
+            let recovered = await Task.detached(priority: .utility) { recover(inbox) }.value
+            guard let self else { return }
+            self.journalRecovery = nil
+            if recovered > 0, let account = self.recoveryAccount {
+                self.reconcileFailedTranscription(account: account)
+            }
         }
     }
 
@@ -211,11 +224,17 @@ final class RecordingController: NSObject, ObservableObject {
         publishFailedTranscriptions()
     }
 
-    private func discardAllFailedTranscriptions() {
+    @discardableResult
+    private func discardAllFailedTranscriptions() -> Bool {
         cancelHistoryRetry()
-        do { try recoveryQueue.removeAll() }
-        catch { retryErrorMessage = "Saved audio could not be deleted. Free some storage and try again." }
-        publishFailedTranscriptions()
+        defer { publishFailedTranscriptions() }
+        do {
+            try recoveryQueue.removeAll()
+            return true
+        } catch {
+            retryErrorMessage = "Saved audio could not be deleted. Free some storage and try again."
+            return false
+        }
     }
 
     private func restoreFailedTranscription() {

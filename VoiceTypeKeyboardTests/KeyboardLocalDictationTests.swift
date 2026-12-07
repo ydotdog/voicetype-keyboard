@@ -203,6 +203,18 @@ struct KeyboardLocalDictationTests {
         #expect(try Data(contentsOf: inbox.audioURL(for: id)) == Data([1, 2, 3]))
     }
 
+    @Test func aClipTheAppMovedInWhileTheKeyboardWasPausedIsKept() throws {
+        var inbox = Self.temporaryInbox()
+        defer { inbox.removeAll() }
+        let app = inbox
+        inbox.beforeMovingIn = {
+            app.sweep(at: Date().addingTimeInterval(KeyboardClipInbox.staleAfter + 1))
+        }
+        let id = try Self.addClip(to: inbox)
+        #expect(inbox.clips().map(\.requestID) == [id])
+        #expect(try Data(contentsOf: inbox.audioURL(for: id)) == Data([1, 2, 3]))
+    }
+
     @Test func aStagedFolderWithoutARecordIsRemovedOnlyOnceItIsOld() throws {
         let inbox = Self.temporaryInbox()
         defer { inbox.removeAll() }

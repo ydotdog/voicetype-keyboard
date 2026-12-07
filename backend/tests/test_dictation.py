@@ -24,6 +24,7 @@ from dictation import multilingual_hints, normalize_transcript, parse_context, p
     ('他说: "你好! 明天见。"', [], '他说：“你好！ 明天见。”'),
     ("今日は図書館です。明天見.", ["zh-Hans", "ja"], "今日は図書館です。明天见。"),
     ("让我想想...", [], "让我想想……"),
+    ("今日は晴れです。你好, 明天见!", [], "今日は晴れです。你好，明天见！"),
     ("金额1,234.56元, 网址example.com.", [], "金额1,234.56元，网址example.com。"),
 ])
 def test_output_normalization(source, languages, expected):

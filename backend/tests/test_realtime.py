@@ -1465,6 +1465,7 @@ def test_pause_detector_tail():
     ([" ", "One", "", "two "], "One two"),
     (["(x", ")"], "(x)"),
     (["(", "x)"], "(x)"),
+    (["我姓", "\U00020BB7"], "我姓\U00020BB7"),
 ])
 def test_join_turns(pieces, text):
     assert realtime.join_turns(pieces) == text
@@ -1483,6 +1484,21 @@ def test_transcript_assembler_waits_for_every_committed_turn():
     long = realtime.TranscriptAssembler()
     long.delta("a", "x" * 600)
     assert long.preview() == ("x" * 500, True)
+
+
+def test_repeated_provider_events_neither_add_usage_nor_finish_early():
+    text = realtime.TranscriptAssembler()
+    text.commits_sent = 2
+    text.committed("a")
+    text.committed("a")
+    text.completed("a", "first", 10.0)
+    text.completed("a", "first", 10.0)
+    assert not text.all_done()
+    assert text.usage_seconds == 10.0
+    text.committed("b")
+    text.completed("b", "second", 5.0)
+    assert text.all_done()
+    assert (text.final_text(), text.usage_seconds) == ("first second", 15.0)
 
 
 @pytest.mark.parametrize("model, seconds, minimum, cost", [

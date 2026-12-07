@@ -13,6 +13,7 @@ final class AccountStore: ObservableObject {
     /// token found in the Keychain is one that could not be deleted, not a
     /// session.
     private let signedOutKey = "accountSignedOut"
+    private let discardPendingRecordingKey = "accountDiscardPendingRecording"
     private let backend: any AccountBackend
     private var balanceRevision: UInt64 = 0
     private var profileRequestRevision: UInt64 = 0
@@ -83,6 +84,7 @@ final class AccountStore: ObservableObject {
             balanceUSDMicros = 0
         }
         SharedAccountStore.balanceText = token.isEmpty ? "" : balanceText
+        shouldDiscardPendingRecording = token.isEmpty && UserDefaults.standard.bool(forKey: discardPendingRecordingKey)
         if token.isEmpty {
             retainTranscriptsForAuthenticationExpiry()
             SharedTranscriptStore.clear()
@@ -236,6 +238,14 @@ final class AccountStore: ObservableObject {
         // with an older token under the new account's ID, is worse than a
         // sign-in that fails and says so. The older session is removed too, so
         // nothing half replaced is left behind.
+        if userID != auth.user.id {
+            retainTranscriptsForAuthenticationExpiry()
+            KeyboardCredentialStore.withdraw()
+            SharedTranscriptStore.clear()
+            TranscriptPasteboard.clearCopiedTranscript()
+            UserDefaults.standard.removeObject(forKey: userIDKey)
+            UserDefaults.standard.removeObject(forKey: emailKey)
+        }
         guard saveToken(auth.token) else {
             signOut(preservePendingRecording: true)
             errorMessage = "VoiceType couldn't save your sign-in on this device. Restart the device, then sign in again."
@@ -246,14 +256,8 @@ final class AccountStore: ObservableObject {
         balanceRefreshTask = nil
         isLoading = false
         shouldDiscardPendingRecording = false
+        UserDefaults.standard.removeObject(forKey: discardPendingRecordingKey)
         sessionID = UUID()
-        if userID != auth.user.id {
-            // The keyboard loses the old session before the old history goes,
-            // so a result it is still waiting for cannot land in the new one.
-            KeyboardCredentialStore.withdraw()
-            SharedTranscriptStore.clear()
-            TranscriptPasteboard.clearCopiedTranscript()
-        }
         token = auth.token
         userID = auth.user.id
         email = auth.user.email ?? ""
@@ -263,6 +267,11 @@ final class AccountStore: ObservableObject {
         restoreRetainedTranscripts(for: auth.user.id)
         shareSessionWithKeyboard()
         apply(balance: auth.balance)
+    }
+
+    func pendingRecordingDiscarded() {
+        guard !isSignedIn else { return }
+        UserDefaults.standard.removeObject(forKey: discardPendingRecordingKey)
     }
 
     func apply(user: UserProfile) {
@@ -335,6 +344,9 @@ final class AccountStore: ObservableObject {
             UserDefaults.standard.removeObject(forKey: retainedTranscriptsKey)
         }
         shouldDiscardPendingRecording = !preservePendingRecording
+        if !preservePendingRecording {
+            UserDefaults.standard.set(true, forKey: discardPendingRecordingKey)
+        }
         sessionID = UUID()
         isLoading = false
         errorMessage = nil

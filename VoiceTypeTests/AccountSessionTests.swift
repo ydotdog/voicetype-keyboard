@@ -61,6 +61,25 @@ struct AccountSessionTests {
         #expect(account.balanceUSDMicros == 200)
     }
 
+    @Test func aSwitchEndedRightAfterStoringTheNewTokenDoesNotPairItWithTheOldAccount() {
+        let account = AccountStore(backend: DeferredAccountBackend())
+        account.apply(auth: auth("A"))
+        defer { account.signOut() }
+        var relaunchedUserID: String?
+        var relaunchedKeyboard: KeyboardCredential?
+        account.saveToken = { token in
+            KeychainStore.save(token, service: "com.kyleqi.voicetype.account", account: "userToken")
+            let relaunched = AccountStore(backend: DeferredAccountBackend())
+            relaunchedUserID = relaunched.userID
+            relaunchedKeyboard = KeyboardCredentialStore.current()
+            return true
+        }
+        account.apply(auth: auth("B"))
+        #expect(relaunchedUserID == "")
+        #expect(relaunchedKeyboard == nil)
+        #expect(account.userID == auth("B").user.id)
+    }
+
     @Test func aSessionTheKeychainWouldNeitherReplaceNorDeleteDoesNotComeBack() {
         let account = AccountStore(backend: DeferredAccountBackend())
         account.apply(auth: auth("A"))
@@ -353,6 +372,13 @@ struct AccountSessionTests {
         #expect(!StoreKitTransactionPolicy.canCredit(productID: product, transactionAccount: owner, signedInAccount: nil, isRevoked: false))
         #expect(!StoreKitTransactionPolicy.canCredit(productID: product, transactionAccount: owner, signedInAccount: owner, isRevoked: true))
         #expect(!StoreKitTransactionPolicy.canCredit(productID: "unrelated.product", transactionAccount: owner, signedInAccount: owner, isRevoked: false))
+    }
+
+    @Test func anUndeliveredPurchaseHoldsDeletionEvenBeforeItCanBeVerified() {
+        let owner = UUID()
+        #expect(StoreKitTransactionPolicy.holdsDeletion(transactionAccount: owner, account: owner, isRevoked: false))
+        #expect(!StoreKitTransactionPolicy.holdsDeletion(transactionAccount: UUID(), account: owner, isRevoked: false))
+        #expect(!StoreKitTransactionPolicy.holdsDeletion(transactionAccount: owner, account: owner, isRevoked: true))
     }
 
     @Test func purchaseWithoutAnAccountTokenIsNotBlamedOnAnotherAccount() throws {
