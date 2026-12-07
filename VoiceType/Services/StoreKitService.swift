@@ -10,8 +10,6 @@ final class StoreKitService: ObservableObject {
 
     private var updatesTask: Task<Void, Never>?
     private let syncCoordinator = PurchaseSyncCoordinator()
-    /// One delivery per transaction: a purchase and the App Store's update
-    /// stream both report it, and the second waits for the first.
     private var deliveries: [UInt64: Task<Void, Error>] = [:]
 
     deinit {
@@ -107,11 +105,15 @@ final class StoreKitService: ObservableObject {
                 }
                 try await submit(verification, account: account)
             case .pending:
-                statusMessage = "Your purchase is awaiting App Store approval. Credit will be checked when the purchase completes."
+                if account.matchesSession(purchaseSession, token: purchaseToken) {
+                    statusMessage = "Your purchase is awaiting App Store approval. Credit will be checked when the purchase completes."
+                }
             case .userCancelled:
                 break
             @unknown default:
-                statusMessage = "The App Store has not completed this purchase. Check purchases again later."
+                if account.matchesSession(purchaseSession, token: purchaseToken) {
+                    statusMessage = "The App Store has not completed this purchase. Check purchases again later."
+                }
             }
         } catch {
             if account.matchesSession(purchaseSession, token: purchaseToken), !Task.isCancelled {
@@ -120,8 +122,6 @@ final class StoreKitService: ObservableObject {
         }
     }
 
-    /// The account ID a new purchase is bound to. A reinstall keeps the sign-in
-    /// but not the ID, so offline the profile can't load it yet.
     func loadPurchaseAccount(_ account: AccountStore, session: UUID, token: String) async -> UUID? {
         if account.appAccountToken == nil {
             await account.refresh()
@@ -144,15 +144,17 @@ final class StoreKitService: ObservableObject {
         await syncCoordinator.run(sessionID: syncSession) { [weak self, weak account] in
             guard let self, let account,
                   account.matchesSession(syncSession, token: syncToken) else { return }
-            self.errorMessage = nil
+            var sawUnfinished = false
             var firstFailure: String?
             for await verification in Transaction.unfinished {
                 guard account.matchesSession(syncSession, token: syncToken), !Task.isCancelled else { return }
+                if !sawUnfinished {
+                    sawUnfinished = true
+                    self.errorMessage = nil
+                }
                 do {
                     try await self.submit(verification, account: account)
                 } catch {
-                    // Continue other receipts, but don't erase this failure when
-                    // a later receipt succeeds and reports its own status.
                     firstFailure = firstFailure ?? error.localizedDescription
                 }
             }
@@ -163,8 +165,6 @@ final class StoreKitService: ObservableObject {
         }
     }
 
-    /// Delivers what is still on its way to the account, and says why the
-    /// account cannot be deleted yet if a purchase of it is still undelivered.
     func purchaseWaitingBeforeDeletion(account: AccountStore) async -> String? {
         if account.appAccountToken == nil { await account.refresh() }
         guard let mine = account.appAccountToken else {
@@ -172,8 +172,12 @@ final class StoreKitService: ObservableObject {
         }
         await syncUnfinishedTransactions(account: account)
         for await verification in Transaction.unfinished {
-            if case let .verified(transaction) = verification,
-               transaction.appAccountToken == mine, transaction.revocationDate == nil {
+            let transaction = verification.unsafePayloadValue
+            if StoreKitTransactionPolicy.holdsDeletion(
+                transactionAccount: transaction.appAccountToken,
+                account: mine,
+                isRevoked: transaction.revocationDate != nil
+            ) {
                 return "A purchase hasn't been added to your credit yet. Connect to the internet and try again, so it isn't lost."
             }
         }
@@ -188,8 +192,6 @@ final class StoreKitService: ObservableObject {
         let requestSession = account.sessionID
         let requestToken = account.token
         statusMessage = nil
-        // Purchases are matched by account ID, which a reinstall loses until the
-        // profile loads. Load it first so one check can credit them.
         if account.appAccountToken == nil {
             await account.refresh()
             guard account.matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
@@ -198,7 +200,7 @@ final class StoreKitService: ObservableObject {
         guard account.matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
         await account.refresh()
         guard account.matchesSession(requestSession, token: requestToken), !Task.isCancelled else { return }
-        if errorMessage == nil, account.errorMessage == nil {
+        if errorMessage == nil, account.errorMessage == nil, statusMessage == nil {
             statusMessage = "Purchase check finished."
         }
     }
@@ -207,8 +209,6 @@ final class StoreKitService: ObservableObject {
         let transaction = try checkVerified(verification)
         guard ProductIDs.all.contains(transaction.productID) else { return }
         guard transaction.revocationDate == nil else {
-            // A refunded purchase has nothing to deliver. Finishing it stops
-            // the App Store from reporting it at every launch.
             await transaction.finish()
             return
         }
@@ -246,14 +246,11 @@ final class StoreKitService: ObservableObject {
             if response.alreadyProcessed {
                 statusMessage = "Your purchase has already been added to your balance."
             } else if response.grantedUSDMicros == 0 {
-                // The server records a sandbox purchase without adding credit.
                 statusMessage = "Test purchase completed. Test purchases don't add credit."
             } else {
                 statusMessage = "Credit added to your balance."
             }
         }
-        // Finish only after the server confirms the grant. If the account changed
-        // while waiting, the original account still received the credit safely.
         await transaction.finish()
     }
 
@@ -268,19 +265,18 @@ final class StoreKitService: ObservableObject {
 }
 
 enum StoreKitTransactionPolicy {
+    static func holdsDeletion(transactionAccount: UUID?, account: UUID, isRevoked: Bool) -> Bool {
+        transactionAccount == account && !isRevoked
+    }
+
     static func canCredit(productID: String, transactionAccount: UUID?, signedInAccount: UUID?, isRevoked: Bool) -> Bool {
         guard ProductIDs.all.contains(productID), !isRevoked,
               let transactionAccount, let signedInAccount else { return false }
         return transactionAccount == signedInAccount
     }
 
-    /// Why a known, unrevoked credit pack can't be credited to the signed-in account.
     static func refusal(transactionAccount: UUID?, signedInAccount: UUID?) -> StoreKitError {
-        // A purchase made outside the app, such as with an offer code, has no
-        // account token, so signing in to another account won't credit it either.
         guard transactionAccount != nil else { return .unlinkedPurchase }
-        // A reinstall keeps the Keychain sign-in but not the stored account ID,
-        // so the owner can't be compared until the profile loads.
         guard signedInAccount != nil else { return .accountNotLoaded }
         return .differentAccount
     }

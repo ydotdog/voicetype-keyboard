@@ -26,30 +26,21 @@ AUDIO_FORMAT = "pcm_s16le_24000_mono"
 SAMPLE_RATE = 24_000
 BYTES_PER_SECOND = SAMPLE_RATE * 2
 MAX_FRAME_BYTES = 32 * 1024
-# The app sends ten frames a second.
 MAX_FRAMES_PER_SECOND = 50
 MAX_TEXT_MESSAGE_CHARS = 32 * 1024
 MAX_AUDIO_SECONDS = 600
-# The app sends 100 ms frames as it records, after one burst of what it
-# buffered while connecting. Faster input is not a recording.
 INGEST_RATE = 1.5
 INGEST_BURST_SECONDS = 15
-# Audio held while the provider session starts.
 MAX_PENDING_SECONDS = 20
 START_TIMEOUT_SECONDS = 10
 UPSTREAM_READY_TIMEOUT_SECONDS = 10
 IDLE_TIMEOUT_SECONDS = 15
 SESSION_TIMEOUT_SECONDS = MAX_AUDIO_SECONDS + 60
 COMMIT_TIMEOUT_SECONDS = 30
-# Recorded audio the app may have failed to send (a late capture start or a
-# dropped frame) before the live result no longer stands for the recording.
 MISSING_AUDIO_TOLERANCE_SECONDS = 1.0
 PARTIAL_INTERVAL_SECONDS = 0.25
 PREVIEW_CHARS = 500
 
-# Models a transcription session accepts. pause_commit_ms commits the buffer
-# at pauses for models that only write text for committed audio; every model
-# commits long turns so the text after stopping arrives quickly.
 REALTIME_MODELS = {
     "gpt-live-transcribe": {"text_timing": "while_speaking", "pause_commit_ms": None, "long_turn_seconds": 30},
     "gpt-transcribe": {"text_timing": "after_pauses", "pause_commit_ms": 700, "long_turn_seconds": 20},
@@ -100,7 +91,6 @@ def realtime_url(base_url: str) -> str:
 
 def session_update(model: str, *, languages: list[str], keywords: list[str], prompt: Optional[str]) -> dict[str, Any]:
     transcription: dict[str, Any] = {"model": model}
-    # As with file uploads to these models, languages replaces language.
     if languages:
         transcription["languages"] = languages
     if keywords:
@@ -110,7 +100,6 @@ def session_update(model: str, *, languages: list[str], keywords: list[str], pro
     return {"type": "session.update", "session": {"type": "transcription", "audio": {"input": {
         "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
         "transcription": transcription,
-        # We commit turns ourselves, so no audio is dropped as silence.
         "turn_detection": None,
     }}}}
 
@@ -129,8 +118,6 @@ async def open_upstream(url: str, api_key: str) -> AsyncIterator[Any]:
 def duration_seconds(usage: Any) -> float:
     if isinstance(usage, dict) and usage.get("type") == "duration":
         value = usage.get("seconds")
-        # No turn is longer than a clip. The range also leaves out NaN, infinity and
-        # a figure that would bill someone for audio they cannot have sent.
         if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= MAX_AUDIO_SECONDS:
             return float(value)
     return 0.0
@@ -143,8 +130,6 @@ class PauseDetector:
     WINDOW_SECONDS = 0.02
     MIN_SPEECH_RMS = 400.0
     SPEECH_OVER_FLOOR = 2.5
-    # A lower bar for the audio after the last pause, so quiet speech there
-    # is still transcribed rather than cleared.
     MIN_SOUND_RMS = 150.0
     SOUND_OVER_FLOOR = 1.5
 
@@ -205,7 +190,6 @@ class PauseDetector:
             self.silence_run = 0.0
         else:
             self.silence_run += self.WINDOW_SECONDS
-        # Falls quickly in quiet moments; rises slowly to steady background noise.
         rate = 0.1 if rms < self.noise_floor else (0.004 if speech else 0.02)
         self.noise_floor += (rms - self.noise_floor) * rate
 
@@ -213,7 +197,8 @@ class PauseDetector:
 def _is_cjk(ch: str) -> bool:
     code = ord(ch)
     return (0x3000 <= code <= 0x30FF or 0x3400 <= code <= 0x4DBF or 0x4E00 <= code <= 0x9FFF
-            or 0xF900 <= code <= 0xFAFF or 0xFF00 <= code <= 0xFFEF)
+            or 0xF900 <= code <= 0xFAFF or 0xFF00 <= code <= 0xFFEF
+            or 0x20000 <= code <= 0x3FFFF)
 
 
 def join_turns(pieces: list[str]) -> str:
@@ -252,6 +237,8 @@ class TranscriptAssembler:
             self.order.append(item)
 
     def committed(self, item: Optional[str]) -> None:
+        if item is not None and item in self.committed_items:
+            return
         self.acks += 1
         if item is not None:
             self._see(item)
@@ -266,6 +253,8 @@ class TranscriptAssembler:
         self.version += 1
 
     def completed(self, item: str, transcript: str, seconds: float) -> None:
+        if item and item in self.finished:
+            return
         self._see(item)
         self.finished[item] = transcript
         self.usage_seconds = min(self.usage_seconds + seconds, float(MAX_AUDIO_SECONDS))
@@ -309,12 +298,8 @@ class RealtimeRelay:
         self.api_key = api_key
         self.configuration = configuration
         self.ready_payload = ready_payload
-        # reserve(seconds) runs before audio up to that length is forwarded and
-        # on_commit when the app ends the clip; both raise RealtimeError to end
-        # the session.
         self.reserve = reserve
         self.on_commit = on_commit
-        # True once the server has been told to stop.
         self.server_stopping = server_stopping
         self.inbox: asyncio.Queue = asyncio.Queue()
         self.detector = PauseDetector(settings["pause_commit_ms"], settings["long_turn_seconds"])
@@ -333,13 +318,20 @@ class RealtimeRelay:
         self.committed_at = 0.0
         self.last_partial: tuple[str, bool] = ("", False)
         self.last_partial_at = 0.0
+        self._stop_error: Optional[RealtimeError] = None
 
     @property
     def forwarded_seconds(self) -> float:
         return self.forwarded_bytes / BYTES_PER_SECOND
 
     def stop(self, error: RealtimeError) -> None:
+        if self._stop_error is None:
+            self._stop_error = error
         self.inbox.put_nowait(("error", error))
+
+    def _check_stopped(self) -> None:
+        if self._stop_error is not None:
+            raise self._stop_error
 
     async def run(self) -> RelayResult:
         tasks = [asyncio.ensure_future(self._read_client()), asyncio.ensure_future(self._run_upstream())]
@@ -356,7 +348,6 @@ class RealtimeRelay:
             try:
                 message = await self.websocket.receive()
             except Exception:
-                # The connection failed without a close frame.
                 message = {"type": "websocket.disconnect", "code": 1006}
             frame = message.get("bytes") if message["type"] == "websocket.receive" else None
             if frame is not None:
@@ -370,8 +361,6 @@ class RealtimeRelay:
                 if received > MAX_AUDIO_SECONDS * BYTES_PER_SECOND + MAX_FRAME_BYTES:
                     self.inbox.put_nowait(("error", too_long_error()))
                     return
-                # Each frame becomes a message to the provider, so the same audio cut
-                # into tiny frames is a flood of them.
                 if received > allowed or frames > recordable * MAX_FRAMES_PER_SECOND:
                     self.inbox.put_nowait(("error", protocol_error("Audio is arriving faster than it can be recorded.")))
                     return
@@ -408,14 +397,17 @@ class RealtimeRelay:
 
     async def _relay(self) -> RelayResult:
         while True:
+            self._check_stopped()
             deadline, expired = self._next_deadline()
             try:
                 kind, value = await asyncio.wait_for(self.inbox.get(), max(0.0, deadline - time.monotonic()))
             except asyncio.TimeoutError:
+                self._check_stopped()
                 if expired is not None:
                     raise expired()
                 await self._send_partial()
                 continue
+            self._check_stopped()
             if kind == "client":
                 await self._on_client(value)
             elif kind == "upstream":
@@ -445,7 +437,6 @@ class RealtimeRelay:
         try:
             await self.websocket.send_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         except Exception:
-            # A clip committed before the app left still finishes and is saved.
             self.client_gone = True
 
     async def _send_upstream(self, event: dict[str, Any]) -> None:
@@ -457,8 +448,6 @@ class RealtimeRelay:
     async def _on_client(self, message: dict[str, Any]) -> None:
         if message["type"] == "websocket.disconnect":
             self.client_gone = True
-            # Uvicorn closes each connection with 1012 as it shuts down. An app
-            # can send 1012 itself, so the code counts only while stopping.
             if message.get("code") == 1012 and self.server_stopping():
                 raise RealtimeError("server_restarting", 503, "The server is restarting.")
             if not self.committed:
@@ -484,7 +473,6 @@ class RealtimeRelay:
 
     async def _on_audio(self, frame: bytes) -> None:
         if self.committed:
-            # Not part of the clip the app committed.
             return
         if self.received_bytes + len(frame) > MAX_AUDIO_SECONDS * BYTES_PER_SECOND:
             raise too_long_error()
@@ -498,7 +486,9 @@ class RealtimeRelay:
         self.pending_bytes += len(frame)
 
     async def _forward(self, frame: bytes) -> None:
+        self._check_stopped()
         await self.reserve((self.forwarded_bytes + len(frame)) / BYTES_PER_SECOND)
+        self._check_stopped()
         end_turn = self.detector.feed(frame)
         await self._send_upstream({"type": "input_audio_buffer.append", "audio": base64.b64encode(frame).decode("ascii")})
         self.forwarded_bytes += len(frame)
@@ -514,7 +504,6 @@ class RealtimeRelay:
         if self.committed:
             raise protocol_error("The recording was already committed.")
         seconds = data.get("audio_seconds")
-        # The range also refuses NaN, infinity and integers too large for a float.
         if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
                 or not 0 <= seconds <= MAX_AUDIO_SECONDS + 1):
             raise protocol_error("audio_seconds must be the recording length in seconds.")
@@ -527,21 +516,23 @@ class RealtimeRelay:
             await self._final_commit()
 
     async def _final_commit(self) -> None:
+        self._check_stopped()
         self.final_commit_sent = True
         tail = self.detector.turn_seconds
         if (self.detector.tail_has_sound or self.text.open_item_has_text()
                 or (self.text.commits_sent == 0 and tail >= 0.1)):
             await self._commit_turn()
         elif tail > 0:
-            # Only silence after the last turn.
             await self._send_upstream({"type": "input_audio_buffer.clear"})
             self.detector.reset_turn()
 
     async def _become_ready(self) -> None:
+        self._check_stopped()
         self.ready = True
         await self._send_client({"type": "ready", **self.ready_payload})
         frames, self.pending, self.pending_bytes = self.pending, [], 0
         for frame in frames:
+            self._check_stopped()
             await self._forward(frame)
         if self.committed:
             await self._final_commit()
@@ -572,7 +563,6 @@ class RealtimeRelay:
             if kind == "error" and error.get("code") == "input_audio_buffer_commit_empty":
                 self.text.commit_empty()
                 return
-            # Codes only: provider messages can quote the request.
             logger.warning("realtime_provider_error", extra={
                 "event_type": kind, "error_type": error.get("type"), "error_code": error.get("code")})
             raise provider_error()

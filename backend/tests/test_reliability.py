@@ -121,7 +121,6 @@ def test_bad_provider_results_release_credit_and_do_not_charge(tmp_path, monkeyp
         response = transcribe(client, user)
         balance = client.get("/v1/me", headers=user["headers"])
     assert response.status_code == 502, response.text
-    # Only a silent clip carries a code; the app keeps these clips for retry.
     assert "code" not in response.json()
     assert balance.json()["balance"]["balance_usd_micros"] == 1_000_000
     with main.db() as conn:
@@ -145,13 +144,11 @@ def test_silent_clip_reports_no_speech_instead_of_an_outage(tmp_path, monkeypatc
         balance = client.get("/v1/me", headers=user["headers"])
     assert response.status_code == 422, response.text
     assert response.json() == {"detail": "No speech was detected in this recording. The audio was still processed and charged.", "code": "no_speech"}
-    # The provider processed the audio, so the clip is charged once and saved.
     charged = 1_000_000 - balance.json()["balance"]["balance_usd_micros"]
     assert charged > 0
     with main.db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM credit_reservations").fetchone()[0] == 0
         assert [tuple(row) for row in conn.execute("SELECT transcript, cost_usd_micros FROM transcriptions")] == [("", charged)]
-    # A retry of the same clip is answered the same way and is not charged again.
     with TestClient(main.app) as client:
         again = client.post(
             "/v1/transcriptions", headers={**user["headers"], "Idempotency-Key": "silent-clip"},
@@ -324,7 +321,6 @@ def transcribe_key(client, user, key, audio=b"fake audio"):
 
 def test_completed_transcription_retry_survives_restart_and_charges_once(tmp_path, monkeypatch):
     main = load_main(tmp_path, monkeypatch)
-    # Token usage accounting needs a token-priced model.
     monkeypatch.setattr(main, "OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
     calls = []
     async def provider(*args, **kwargs):
@@ -335,8 +331,6 @@ def test_completed_transcription_retry_survives_restart_and_charges_once(tmp_pat
         user = auth(client, "alice")
         fund(client, user)
         first = transcribe_key(client, user, "stable-clip")
-    # A new application lifespan uses the persisted result, even when the last
-    # response never made it back to the phone before it restarted.
     with TestClient(main.app) as client:
         fund(client, user, 500_000)
         retry = transcribe_key(client, user, "stable-clip")
@@ -561,7 +555,6 @@ def test_silent_upload_is_charged_through_the_real_provider_path(tmp_path, monke
         assert charged == main.calculate_cost(model=first.headers.get("x-model") or main.service_default_model(),
                                               audio_seconds=10.0, transcript="", input_tokens=None, output_tokens=None)[0]
         assert charged > 0
-        # The app's retry of the same clip neither calls the provider nor charges again.
         again = post()
         assert again.status_code == 422 and again.json()["code"] == "no_speech"
         assert before - balance(client, user) == charged and len(calls) == 1
@@ -582,7 +575,6 @@ def test_upload_waiting_for_the_database_does_not_stop_other_requests(tmp_path, 
         lock_user = main.lock_user
 
         def held_lock(conn, user_id):
-            # Another transaction holds this user's row: the upload has to wait.
             if not gate.is_set():
                 entered.set()
                 gate.wait(10)
@@ -595,7 +587,6 @@ def test_upload_waiting_for_the_database_does_not_stop_other_requests(tmp_path, 
         try:
             assert entered.wait(5)
             started = time.monotonic()
-            # Every request is dispatched by the event loop, which the wait must leave free.
             assert client.get("/health").status_code == 200
             assert time.monotonic() - started < 3
         finally:
@@ -656,7 +647,6 @@ def test_a_retry_of_a_finished_clip_is_answered_without_decoding_it_again(tmp_pa
         fund(client, user)
         first = transcribe_key(client, user, "clip-1")
         again = transcribe_key(client, user, "clip-1")
-        # Different audio under the same key is still refused, after decoding.
         other = transcribe_key(client, user, "clip-1", audio=b"other audio")
     assert first.status_code == again.status_code == 200
     assert again.json() == first.json()
@@ -677,7 +667,110 @@ def test_provider_calls_share_one_connection_pool_while_the_service_runs(tmp_pat
         client.portal.call(two_calls)
         shared = seen[0]
         assert seen[1] is shared and not shared.is_closed
-    # Closed with the service; a call outside it gets a client of its own.
     assert shared.is_closed
     asyncio.run(two_calls())
     assert seen[2] is not shared and seen[2].is_closed
+
+
+def test_record_charge_retry_after_commit_is_idempotent_and_skips_redundant_release(tmp_path, monkeypatch):
+    """If the DB connection drops after record_charge() commits, retrying must
+    find the saved transcription instead of failing with UniqueViolation, and
+    finally must not open a redundant release() transaction after a charge."""
+    from contextlib import contextmanager
+    main = load_main(tmp_path, monkeypatch)
+    async def provider(*args, **kwargs):
+        return {"text": "paid once"}
+    monkeypatch.setattr(main, "transcribe_audio", provider)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(main.asyncio, "sleep", lambda _: real_sleep(0))
+
+    real_db = main.db
+    commits = 0
+    post_charge_db_calls = 0
+    charged_once = False
+
+    @contextmanager
+    def flaky_db():
+        nonlocal commits, post_charge_db_calls, charged_once
+        with real_db() as conn:
+            yield conn
+            has_transcription = conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0] > 0
+        if has_transcription and not charged_once:
+            charged_once = True
+            commits += 1
+            raise RuntimeError("connection dropped after commit")
+        elif charged_once:
+            post_charge_db_calls += 1
+
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        fund(client, user)
+        monkeypatch.setattr(main, "db", flaky_db)
+        response = transcribe(client, user)
+    assert response.status_code == 200, response.text
+    assert response.json()["transcript"] == "paid once"
+    assert commits == 1
+    assert post_charge_db_calls == 1
+    with real_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0] == 1
+
+
+def test_off_event_loop_preserves_active_provider_across_rotation(tmp_path, monkeypatch):
+    """Rotating provider config mid-transcription must not change the
+    provider_account_id recorded by the in-flight request."""
+    from provider_admin import ProviderSettings
+    main = load_main(tmp_path, monkeypatch)
+    current = [ProviderSettings(model="gpt-4o-mini-transcribe", account_id="acct-before", api_key="k1")]
+    monkeypatch.setattr(main.provider_store, "current", lambda: current[0])
+
+    async def rotating_provider(*args, **kwargs):
+        current[0] = ProviderSettings(model="gpt-4o-mini-transcribe", account_id="acct-after", api_key="k2")
+        return {"text": "captured under old account"}
+
+    monkeypatch.setattr(main, "transcribe_audio", rotating_provider)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        fund(client, user)
+        response = transcribe(client, user)
+    assert response.status_code == 200, response.text
+    with main.db() as conn:
+        account_id = conn.execute("SELECT provider_account_id FROM transcriptions").fetchone()[0]
+    assert account_id == "acct-before"
+
+
+def test_streaming_worker_buffers_audio_before_upload_file_closes(tmp_path, monkeypatch):
+    """Closing the FastAPI UploadFile after create_transcription hands off a
+    streamed request must not fail the detached worker."""
+    main = load_main(tmp_path, monkeypatch)
+    file = UploadFile(file=io.BytesIO(b"streamed clip bytes"), filename="clip.m4a")
+
+    async def check():
+        buffered = main._BufferedUpload(await file.read(main.MAX_AUDIO_BYTES + 1), file.filename, file.content_type)
+        await file.close()
+        assert await buffered.read() == b"streamed clip bytes"
+        assert buffered.filename == "clip.m4a"
+
+    asyncio.run(check())
+
+
+def test_unnamed_session_sign_out_cutoff_never_moves_backward(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        uid = user["payload"]["user"]["id"]
+        now = int(datetime.now(timezone.utc).timestamp())
+        older = main.jwt.encode({"iss": main.JWT_ISSUER, "sub": uid, "iat": now - 200, "exp": now + 3600},
+                                main.JWT_SECRET, algorithm="HS256")
+        newer = main.jwt.encode({"iss": main.JWT_ISSUER, "sub": uid, "iat": now - 100, "exp": now + 3600},
+                                main.JWT_SECRET, algorithm="HS256")
+        assert client.post("/v1/auth/sign-out", headers={"Authorization": f"Bearer {newer}"}).status_code == 200
+        with main.db() as conn:
+            main.execute(conn,
+                         "UPDATE users SET unnamed_sessions_ended_at = "
+                         "CASE WHEN unnamed_sessions_ended_at IS NULL OR unnamed_sessions_ended_at < ? "
+                         "THEN ? ELSE unnamed_sessions_ended_at END WHERE id = ?",
+                         (now - 200, now - 200, uid))
+            cutoff = conn.execute("SELECT unnamed_sessions_ended_at FROM users WHERE id = ?", (uid,)).fetchone()[0]
+        assert cutoff == now - 100
+        assert client.get("/v1/me", headers={"Authorization": f"Bearer {newer}"}).status_code == 401
+        assert client.get("/v1/me", headers={"Authorization": f"Bearer {older}"}).status_code == 401

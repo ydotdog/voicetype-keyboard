@@ -16,95 +16,105 @@ struct DashboardView: View {
     @State private var toastDismissID = UUID()
 
     var body: some View {
-        Group {
-            ZStack(alignment: .bottom) {
-                AppTheme.background.ignoresSafeArea()
-
-                if !account.isSignedIn {
-                    SignInScreen()
-                        .environmentObject(account)
-                } else if onboarding.presentation == .firstRun {
-                    OnboardingFlowView(onboarding: onboarding, account: account, store: store, recorder: recorder)
-                        .transition(.opacity)
-                } else {
-                    signedInContent
-                        .transition(.opacity)
-                }
-            }
-            .animation(.snappy, value: onboarding.presentation == .firstRun)
-            .sheet(isPresented: isChecklistPresented) {
-                SetupChecklistView(
-                    snapshot: onboarding.snapshot,
-                    balanceText: account.balanceText,
-                    allowMicrophone: { Task { await recorder.requestMicrophoneAccess() } },
-                    addCredit: {
-                        onboarding.finish()
-                        selectedTab = .credit
-                    },
-                    close: onboarding.finish
-                )
-            }
-            // Before the first frame, so someone who left the guide half way
-            // comes back to it rather than to a flash of the tabs.
-            .onAppear {
-                guard account.isSignedIn else { return }
-                syncOnboarding()
-                onboarding.sessionBegan(userID: account.userID, justSignedIn: false)
-            }
-            // The tabs show the toast themselves, inside each tab's safe area.
-            .toast(showsTabs ? nil : toastMessage, bottomPadding: 26)
-            .task {
-                await initialLoad()
-            }
-            .onChange(of: appState.homeRequestID, initial: true) { _, requestID in
-                guard requestID != nil else { return }
-                showHome()
-            }
-            .task(id: appState.keyboardSetupRequestID) {
-                handleKeyboardSetupRequest()
-            }
-            .onChange(of: account.sessionID) { _, _ in
-                store.accountDidChange()
-                recorder.cancel(discardFailed: account.shouldDiscardPendingRecording)
-                recorder.reconcileFailedTranscription(account: account)
-                recorder.refreshLatest()
-                transcriptHistory = []
-                selectedTab = .home
-                if account.isSignedIn {
-                    syncOnboarding()
-                    onboarding.sessionBegan(userID: account.userID, justSignedIn: true)
-                    Task { await signedInLoad() }
-                } else {
-                    onboarding.sessionEnded()
-                }
+        rootContent
+            .onChange(of: account.sessionID) { _, _ in handleSessionChange() }
+            .onChange(of: account.userID) { oldUserID, newUserID in
+                handleUserIDLoaded(from: oldUserID, to: newUserID)
             }
             .onChange(of: recorder.microphoneAccess) { _, _ in syncOnboarding() }
             .onChange(of: account.balanceUSDMicros) { _, _ in syncOnboarding() }
             .onChange(of: account.hasLoadedBalance) { _, _ in syncOnboarding() }
             .onChange(of: transcriptHistory.count) { _, _ in syncOnboarding() }
-            .onChange(of: scenePhase) { _, phase in
-                guard phase == .active else { return }
-                recorder.refreshMicrophoneAccess()
-                // Coming back from Settings: the keyboard may be on now.
-                syncOnboarding()
-                Task {
-                    await account.refresh()
-                    await store.syncUnfinishedTransactions(account: account)
-                    // Picks up clips the keyboard recorded and could not finish.
-                    recorder.reconcileFailedTranscription(account: account)
-                    recorder.refreshLatest()
-                    refreshHistory()
-                }
+            .onChange(of: scenePhase) { _, phase in handleScenePhase(phase) }
+            .onChange(of: recorder.lastTranscript) { _, _ in refreshHistory() }
+            .onChange(of: recorder.failedTranscriptions.map(\.id)) { _, _ in refreshHistory() }
+            .onChange(of: recorder.retryingTranscriptionID) { _, _ in refreshHistory() }
+    }
+
+    private var rootContent: some View {
+        ZStack(alignment: .bottom) {
+            AppTheme.background.ignoresSafeArea()
+
+            if !account.isSignedIn {
+                SignInScreen()
+                    .environmentObject(account)
+            } else if onboarding.presentation == .firstRun {
+                OnboardingFlowView(onboarding: onboarding, account: account, store: store, recorder: recorder)
+                    .transition(.opacity)
+            } else {
+                signedInContent
+                    .transition(.opacity)
             }
-            .onChange(of: recorder.lastTranscript) { _, _ in
-                refreshHistory()
-            }
-            .onChange(of: recorder.failedTranscriptions.map(\.id)) { _, _ in
-                refreshHistory()
-            }
-            .onChange(of: recorder.retryingTranscriptionID) { _, _ in
-                refreshHistory()
-            }
+        }
+        .animation(.snappy, value: onboarding.presentation == .firstRun)
+        .sheet(isPresented: isChecklistPresented) {
+            SetupChecklistView(
+                snapshot: onboarding.snapshot,
+                balanceText: account.balanceText,
+                allowMicrophone: { Task { await recorder.requestMicrophoneAccess() } },
+                addCredit: {
+                    onboarding.finish()
+                    selectedTab = .credit
+                },
+                close: onboarding.finish
+            )
+        }
+        .onAppear {
+            guard account.isSignedIn else { return }
+            syncOnboarding()
+            onboarding.sessionBegan(userID: account.userID, justSignedIn: false)
+        }
+        .toast(showsTabs ? nil : toastMessage, bottomPadding: 26)
+        .task {
+            await initialLoad()
+        }
+        .onChange(of: appState.homeRequestID, initial: true) { _, requestID in
+            guard requestID != nil else { return }
+            showHome()
+        }
+        .task(id: appState.keyboardSetupRequestID) {
+            handleKeyboardSetupRequest()
+        }
+    }
+
+    private func handleSessionChange() {
+        store.accountDidChange()
+        recorder.cancel(discardFailed: account.shouldDiscardPendingRecording)
+        recorder.reconcileFailedTranscription(account: account)
+        recorder.refreshLatest()
+        refreshHistory()
+        selectedTab = .home
+        if account.isSignedIn {
+            syncOnboarding()
+            onboarding.sessionBegan(userID: account.userID, justSignedIn: true)
+            Task { await signedInLoad() }
+        } else {
+            onboarding.sessionEnded()
+        }
+    }
+
+    private func handleUserIDLoaded(from oldUserID: String, to newUserID: String) {
+        guard oldUserID.isEmpty, !newUserID.isEmpty, account.isSignedIn else { return }
+        syncOnboarding()
+        onboarding.sessionBegan(userID: newUserID, justSignedIn: false)
+        recorder.reconcileFailedTranscription(account: account)
+        recorder.refreshLatest()
+        refreshHistory()
+    }
+
+    private func handleScenePhase(_ phase: ScenePhase) {
+        guard phase == .active else { return }
+        recorder.refreshMicrophoneAccess()
+        syncOnboarding()
+        recorder.reconcileFailedTranscription(account: account)
+        recorder.refreshLatest()
+        refreshHistory()
+        Task {
+            await account.refresh()
+            await store.syncUnfinishedTransactions(account: account)
+            recorder.reconcileFailedTranscription(account: account)
+            recorder.refreshLatest()
+            refreshHistory()
         }
     }
 
@@ -160,10 +170,10 @@ struct DashboardView: View {
             .background(AppTheme.background)
             .refreshable {
                 await account.refresh()
+                recorder.reconcileFailedTranscription(account: account)
+                recorder.refreshLatest()
                 refreshHistory()
             }
-            // Inside the tab, so the toast clears the tab bar wherever the
-            // system puts it: along the bottom, or along a side on iPhone Duo.
             .toast(toastMessage, bottomPadding: 16)
         }
     }
@@ -212,8 +222,6 @@ struct DashboardView: View {
     private func handleKeyboardSetupRequest() {
         guard appState.keyboardSetupRequestID != nil else { return }
         account.errorMessage = nil
-        // Signed out, the sign-in screen comes first and the guide follows it.
-        // In the middle of the guide, the guide is already the answer.
         guard account.isSignedIn, onboarding.presentation == nil else { return }
         syncOnboarding()
         onboarding.showChecklist()
@@ -264,7 +272,6 @@ enum VoiceTypeTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// System navigation owns safe areas, accessibility and Liquid Glass appearance.
 struct VoiceTypeTabs<Content: View>: View {
     @Binding var selection: VoiceTypeTab
     @ViewBuilder var content: (VoiceTypeTab) -> Content
@@ -288,7 +295,6 @@ struct VoiceTypeTabs<Content: View>: View {
 
 struct SignInScreen: View {
     @EnvironmentObject private var account: AccountStore
-    /// Draws the hero at this one moment. For still pictures.
     var heroTime: Double?
 
     var body: some View {
@@ -356,9 +362,6 @@ struct SignInScreen: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 24)
-                // At least as tall as the window, so the gaps above share the
-                // spare height: a tall window keeps them at full size, and the
-                // closed iPhone Duo tightens them before the page has to scroll.
                 .frame(maxWidth: 520, minHeight: proxy.size.height, alignment: .top)
                 .frame(maxWidth: .infinity)
             }
@@ -370,6 +373,7 @@ struct SignInScreen: View {
     }
 
     private func handle(_ result: Result<ASAuthorization, Error>) async {
+        guard !account.isSignedIn else { return }
         account.errorMessage = nil
 
         switch result {
@@ -426,8 +430,6 @@ struct SignInScreen: View {
     }
 }
 
-/// A vertical gap that takes its preferred height when there is room and gives
-/// height back, down to its minimum, before the page has to scroll.
 private struct AppleSignInControl: UIViewRepresentable {
     let style: ASAuthorizationAppleIDButton.Style
     let onRequest: () -> Void
@@ -446,6 +448,7 @@ private struct AppleSignInControl: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ASAuthorizationAppleIDButton, context: Context) {
+        uiView.isEnabled = context.environment.isEnabled
         context.coordinator.onRequest = onRequest
         context.coordinator.onCompletion = onCompletion
     }
@@ -465,7 +468,7 @@ private struct AppleSignInControl: UIViewRepresentable {
         }
 
         @objc func startSignIn() {
-            guard authorizationController == nil else { return }
+            guard authorizationController == nil, signInButton?.isEnabled != false else { return }
             onRequest()
             UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.85)
 
@@ -522,14 +525,10 @@ struct HomeScreen: View {
     }
 }
 
-/// The primary control precedes every changing status/error view.
 struct HomeContent: View {
     let microphone: MicrophoneAccess
-    /// The microphone is allowed but VoiceType is not among the keyboards,
-    /// so "ready" would be untrue.
     var needsKeyboardSetup = false
     let errorMessage: String?
-    /// The account whose transcription mode and model Home shows and changes.
     var transcriptionUserID: String?
     let allowMicrophone: () -> Void
     let openSetup: () -> Void
@@ -539,8 +538,6 @@ struct HomeContent: View {
             VoiceTypeLogo()
                 .frame(height: 44, alignment: .leading)
 
-            // What the keyboard needs leads; the settings and notes follow
-            // below it, or beside it once the window is wide enough.
             PageColumns {
                 HomeHero(state: heroState, action: primaryAction)
             } secondary: {
@@ -577,9 +574,6 @@ struct HomeContent: View {
     }
 }
 
-/// The card Home leads with: whether the keyboard can type for you, and the
-/// one thing to do when it can't. It keeps the stage's colours in light and
-/// dark appearance.
 struct HomeHero: View {
     enum State {
         case ready
@@ -739,7 +733,6 @@ struct HistoryContent: View {
     let failedTranscriptions: [FailedTranscriptionSnapshot]
     let retryingTranscriptionID: UUID?
     let retryErrorMessage: String?
-    /// Text heard so far in the recording being retried.
     var retryPartialTranscript = ""
     let isSignedIn: Bool
     let copy: (TranscriptSnapshot) -> Void
@@ -923,8 +916,6 @@ private struct FailedTranscriptionHistoryRow: View {
     }
 }
 
-/// The newest words of a transcript still in progress. Saved corrections are
-/// applied only to the final text, so a word may change when it finishes.
 private struct PartialTranscriptPreview: View {
     let text: String
     let lineLimit: Int
@@ -954,14 +945,11 @@ private struct HistoryRow: View {
     @State private var fullHeight: CGFloat = 0
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    // Measured, not guessed from character counts: CJK and Latin text wrap
-    // at very different lengths.
     private var isTruncated: Bool { fullHeight > previewHeight + 1 }
 
     var body: some View {
         Group {
             if isExpanded {
-                // Full text gets the whole card width; the actions move below it.
                 VStack(alignment: .leading, spacing: 8) {
                     transcriptText
                         .fixedSize(horizontal: false, vertical: true)
@@ -973,8 +961,6 @@ private struct HistoryRow: View {
                     }
                 }
             } else if horizontalSizeClass == .compact {
-                // On a phone the actions beside the text would leave it a
-                // dozen characters a line. The text takes the width instead.
                 VStack(alignment: .leading, spacing: 6) {
                     preview
                     if isTruncated {
@@ -1002,8 +988,6 @@ private struct HistoryRow: View {
         .padding(.vertical, 14)
     }
 
-    /// The first lines of the text, measured against all of it to tell
-    /// whether there is more to show.
     private var preview: some View {
         transcriptText
             .lineLimit(HistoryDisplay.previewLineLimit)
@@ -1080,8 +1064,6 @@ struct CreditScreen: View {
     @ObservedObject var account: AccountStore
 
     var body: some View {
-        // The balance leads; the packs follow below it, or beside it once the
-        // window is wide enough.
         PageColumns(spacing: 18) {
             BalanceBlock(balanceText: account.balanceText)
 
@@ -1122,8 +1104,6 @@ struct CreditScreen: View {
     }
 }
 
-/// The packs and the button that buys the picked one. Tapping a pack only
-/// selects it.
 struct CreditPackPicker: View {
     @ObservedObject var store: StoreKitService
     @ObservedObject var account: AccountStore
@@ -1268,7 +1248,6 @@ private struct CreditPackCard: View {
 }
 
 struct SettingsScreen: View {
-    /// Support goes straight to the owner's inbox, with the versions a reply needs.
     static let supportEmailURL: URL = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
@@ -1304,9 +1283,11 @@ struct SettingsScreen: View {
                 Button { sheet = .dictation } label: {
                     Label("Languages & vocabulary", systemImage: "character.bubble")
                 }
+                .disabled(account.userID.isEmpty)
                 Button { sheet = .model } label: {
                     Label("Transcription mode & model", systemImage: "waveform")
                 }
+                .disabled(account.userID.isEmpty)
                 Button(action: openKeyboardSetup) {
                     Label("Set up VoiceType keyboard", systemImage: "keyboard")
                 }
@@ -1373,8 +1354,6 @@ private struct AccountSummaryCard: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            // Deep green in both appearances, so the white and amber bars
-            // of the mark stay readable on it.
             Circle()
                 .fill(AppTheme.primaryControl)
                 .frame(width: 48, height: 48)
@@ -1507,7 +1486,6 @@ private struct ToastView: View {
 }
 
 extension View {
-    /// Shows a transient message along the bottom of this view's safe area.
     func toast(_ message: String?, bottomPadding: CGFloat) -> some View {
         overlay(alignment: .bottom) {
             if let message {

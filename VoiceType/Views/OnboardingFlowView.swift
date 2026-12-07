@@ -3,29 +3,21 @@ import SwiftUI
 import UIKit
 
 enum SystemSettings {
-    /// Opens VoiceType's own page in the Settings app, where both Microphone
-    /// and Keyboards are.
     static func open() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
     }
 }
 
-// MARK: - First run
-
-/// The guide a new account walks through after signing in: one thing per
-/// screen, each shown as a demo of the taps it takes, moving on by itself as
-/// soon as the thing is done.
 struct OnboardingFlowView: View {
     @ObservedObject var onboarding: OnboardingCoordinator
     @ObservedObject var account: AccountStore
     @ObservedObject var store: StoreKitService
     @ObservedObject var recorder: RecordingController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The step on screen. It trails `onboarding.currentStep` for a moment
-    /// when a step completes, so its check mark can be seen.
     @State private var displayed: OnboardingStep?
     @State private var justCompleted = false
+    @State private var advanceTask: Task<Void, Never>?
     @State private var openedSettings = false
 
     private var step: OnboardingStep { displayed ?? onboarding.currentStep }
@@ -69,6 +61,10 @@ struct OnboardingFlowView: View {
         .preferredColorScheme(.dark)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .onAppear { if displayed == nil { displayed = onboarding.currentStep } }
+        .onDisappear {
+            advanceTask?.cancel()
+            advanceTask = nil
+        }
         .onChange(of: onboarding.currentStep) { _, next in
             advance(to: next)
         }
@@ -76,6 +72,9 @@ struct OnboardingFlowView: View {
     }
 
     private func skipCurrentStep() {
+        advanceTask?.cancel()
+        advanceTask = nil
+        justCompleted = false
         if step == .tryIt {
             onboarding.finish()
             return
@@ -84,16 +83,29 @@ struct OnboardingFlowView: View {
         withAnimation(.snappy) { displayed = onboarding.currentStep }
     }
 
-    /// The step on screen was completed: show its check mark, then move on.
     private func advance(to next: OnboardingStep) {
-        guard next != displayed, !justCompleted else { return }
+        guard next != displayed else { return }
+        let currentIndex = displayed.flatMap { OnboardingStep.allCases.firstIndex(of: $0) }
+        let nextIndex = OnboardingStep.allCases.firstIndex(of: next)
+        let movingForward = if let currentIndex, let nextIndex { nextIndex > currentIndex } else { false }
+        guard movingForward else {
+            advanceTask?.cancel()
+            advanceTask = nil
+            justCompleted = false
+            withAnimation(.snappy(duration: 0.35)) { displayed = next }
+            return
+        }
+        guard !justCompleted else { return }
         justCompleted = true
-        Task {
+        advanceTask?.cancel()
+        advanceTask = Task {
             try? await Task.sleep(for: .milliseconds(1100))
+            guard !Task.isCancelled else { return }
             withAnimation(.snappy(duration: 0.35)) {
                 displayed = onboarding.currentStep
                 justCompleted = false
             }
+            advanceTask = nil
         }
     }
 }
@@ -130,8 +142,6 @@ private struct StageHeader: View {
     }
 }
 
-/// The shape every step shares: the demo, a headline, and the button that
-/// does the one thing the step is for.
 struct StageStep<Demo: View, Actions: View>: View {
     let title: String
     var line: String?
@@ -172,12 +182,9 @@ struct StageStep<Demo: View, Actions: View>: View {
     }
 }
 
-// MARK: - Microphone
-
 struct MicrophoneStepContent: View {
     let access: MicrophoneAccess
     var isComplete = false
-    /// Draws the demo at this one moment. For still pictures.
     var demoTime: Double?
     let allow: () -> Void
 
@@ -224,12 +231,9 @@ struct MicrophoneStepContent: View {
     }
 }
 
-// MARK: - Keyboard and Full Access
-
 struct KeyboardStepContent: View {
     var isComplete = false
     var showsManualConfirm = false
-    /// Draws the demo at this one moment. For still pictures.
     var demoTime: Double?
     let openSettings: () -> Void
     let confirmManually: () -> Void
@@ -255,7 +259,6 @@ struct KeyboardStepContent: View {
     }
 }
 
-/// The Settings demo with the instruction it is acting out underneath.
 struct SettingsWalkthrough: View {
     var fixedTime: Double?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -291,7 +294,6 @@ struct SettingsWalkthrough: View {
 }
 
 private struct StepCaption: View {
-    /// nil shows a check mark instead.
     let number: Int?
     let text: String
 
@@ -314,10 +316,6 @@ private struct StepCaption: View {
     }
 }
 
-// MARK: - Credit
-
-/// Shown only to an account with no credit, so that the first sentence does
-/// not fail for lack of it.
 struct CreditStepContent: View {
     @ObservedObject var store: StoreKitService
     @ObservedObject var account: AccountStore
@@ -340,11 +338,35 @@ struct CreditStepContent: View {
                         await store.loadProducts()
                     }
 
+                if let status = store.statusMessage {
+                    Text(status)
+                        .font(.footnote)
+                        .foregroundStyle(Stage.creamSoft)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let error = store.errorMessage {
                     Text(error)
                         .font(.footnote)
                         .foregroundStyle(Stage.live)
+                        .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if store.products.isEmpty {
+                    if store.isLoading {
+                        ProgressView()
+                            .tint(Stage.cream)
+                            .padding(.top, 4)
+                    } else {
+                        Button("Reload packs") {
+                            Task { await store.loadProducts() }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Stage.cream)
+                        .padding(.top, 4)
+                    }
                 }
             }
             .padding(.horizontal, 24)
@@ -357,23 +379,14 @@ struct CreditStepContent: View {
     }
 }
 
-// MARK: - Try it
-
-/// Where the user is in their first dictation.
 enum TryItPhase: Equatable {
-    /// The system keyboard is up; VoiceType has not appeared.
     case switching
-    /// Still no VoiceType after a while, or after changing keyboards.
     case stuck
-    /// VoiceType is on screen with Full Access.
     case ready
     case succeeded(String)
 }
 
-/// The last step: a real text field, so the first sentence is dictated here
-/// and the guide can see that everything works.
 struct TryItStep: View {
-    /// Shown as the main button once a sentence has arrived.
     var finishTitle = "Start using VoiceType"
     let finish: () -> Void
     @State private var enteredAt = Date()
@@ -391,10 +404,8 @@ struct TryItStep: View {
             }
             .onDisappear { observer = nil }
             .task {
-                // The field takes focus once the step has slid in.
                 try? await Task.sleep(for: .milliseconds(450))
                 isFocused = true
-                // The keyboard's notice is the fast path; this catches a missed one.
                 while !Task.isCancelled {
                     evaluate()
                     try? await Task.sleep(for: .seconds(1))
@@ -425,9 +436,6 @@ struct TryItStep: View {
         withAnimation(.snappy) { phase = next }
     }
 
-    /// Decides the phase from what the keyboard has reported since the step
-    /// opened. Success needs a transcript made after that moment, so text
-    /// typed on the system keyboard never counts.
     static func phase(
         now: Date,
         enteredAt: Date,
@@ -440,8 +448,6 @@ struct TryItStep: View {
         let text = latest.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if latest.createdAt >= enteredAt, !text.isEmpty { return .succeeded(text) }
         if let fullAccessSeenAt, fullAccessSeenAt >= enteredAt { return .ready }
-        // A keyboard change that VoiceType did not answer means another
-        // keyboard came up, or VoiceType came up without Full Access.
         if let changedKeyboardAt, now.timeIntervalSince(changedKeyboardAt) >= 2 { return .stuck }
         if now.timeIntervalSince(enteredAt) >= 15 { return .stuck }
         return .switching
@@ -453,7 +459,6 @@ struct TryItContent: View {
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
     var finishTitle = "Start using VoiceType"
-    /// Draws the demo at this one moment. For still pictures.
     var demoTime: Double?
     let finish: () -> Void
 
@@ -484,7 +489,6 @@ struct TryItContent: View {
                 .padding(.top, 4)
                 .accessibilityAddTraits(.isHeader)
 
-            // The demo gives way first when the keyboard leaves little room.
             GeometryReader { proxy in
                 DemoClock(period: KeyboardDemo.period(story), fixedTime: demoTime,
                           stillTime: KeyboardDemo.stillTime(story)) { time in
@@ -520,7 +524,6 @@ struct TryItContent: View {
         }
     }
 
-    /// Sits right above the real keyboard and points at what to tap on it.
     @ViewBuilder
     private var coach: some View {
         switch phase {
@@ -574,7 +577,6 @@ struct TryItContent: View {
     }
 }
 
-/// Text that arrives a word at a time, as if it were being dictated.
 struct RevealedText: View {
     let text: String
     var animates = true
@@ -606,14 +608,9 @@ struct RevealedText: View {
     }
 }
 
-// MARK: - Checklist
-
-/// What Home and Settings open later: where setup stands, the action each
-/// unfinished item needs, and a place to try the keyboard.
 struct SetupChecklistView: View {
     let snapshot: OnboardingSnapshot
     let balanceText: String
-    /// Draws the Settings demo at this one moment. For still pictures.
     var demoTime: Double?
     let allowMicrophone: () -> Void
     let addCredit: () -> Void

@@ -1,21 +1,3 @@
-// Turns the hinge of an iPhone Duo simulator and reads the angle back. It runs
-// inside the simulator, started with `xcrun simctl spawn <udid> <program> ...`,
-// and scripts/ci/run_ios_tests.sh builds it on the machine that runs the tests.
-// It is a tool for the tests only and is not part of the app.
-//
-// usage: duo_hinge set <degrees>   0 is closed, 130 half open, 180 fully open
-//        duo_hinge angle           prints the angle the device reports and
-//                                  whether the device calls it valid
-//
-// Simulator offers no command for the hinge. The device takes the hinge position
-// from a vendor-defined HID event whose data is a serialized dictionary that names
-// Simulator's hinge slider. That dictionary and the event's usage page and usage
-// are the ones the fold helper of the callstack/agent-device project (MIT License)
-// sends. The angle is read from CoreMotion's CMAngleManager, the source of the
-// hinge angle that Xcode's devicectl reports. All of these are private interfaces
-// of the simulator runtime. They are looked up when the program runs, so a missing
-// one is reported by name instead of failing the build.
-
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
@@ -32,7 +14,6 @@ typedef CFTypeRef (*VendorEventFunction)(CFAllocatorRef allocator, uint64_t time
 typedef CFTypeRef (*ClientFunction)(CFAllocatorRef allocator);
 typedef void (*DispatchFunction)(CFTypeRef client, CFTypeRef event);
 
-// kIOCFSerializeToBinary
 static const CFOptionFlags SerializeToBinary = 1;
 static const uint32_t SimulatorControlUsagePage = 0xff61;
 static const uint32_t SimulatorControlUsage = 0x5b;
@@ -116,8 +97,6 @@ static int readAngle(void) {
   __block double degrees = NAN;
   __block BOOL valid = NO;
   __block BOOL received = NO;
-  // The manager calls this with the sample first. The block reads only that
-  // argument; what follows it is ignored.
   void (^handler)(id) = ^(id sample) {
     if (!answers(sample, angleDegrees)) {
       return;

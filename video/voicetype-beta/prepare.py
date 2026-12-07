@@ -7,7 +7,6 @@ source=P.parents[1]/'build/product-restore-20261002/store-screenshots'
 for short in ['home','dictation','history']:
  shutil.copy2(source/f'voicetype-store-{short}-iphone.png',A/f'simulator-{short}.png')
 shutil.copy2(P.parents[1]/'VoiceType/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png',A/'icon.png')
-# Exclude the abandoned device capture from all deliverables.
 (A/'iphone-home.png').unlink(missing_ok=True)
 scenes=[
  {'key':'hook','voice':'长消息懒得打，又不想让对方听一分钟语音？','min':4.4},

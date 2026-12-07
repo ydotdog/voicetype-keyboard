@@ -2,13 +2,10 @@ import Foundation
 import Testing
 @testable import VoiceType
 
-// Uploads run against an in-process URLProtocol stub: nothing reaches the network or the service.
 @Suite(.serialized)
 @MainActor
 struct TranscriptionModeTests {
     private static let pendingDetail = "This recording is still being transcribed. Retry in up to 30 seconds."
-
-    // MARK: Upload while an earlier attempt is still running
 
     @Test func anUploadWaitsForTheEarlierAttemptToFinish() async throws {
         let id = UUID()
@@ -51,7 +48,6 @@ struct TranscriptionModeTests {
             .init(status: 503, retryAfter: "1", body: busy),
             .init(status: 200, retryAfter: nil, body: finished),
         ])
-        // No patience asked for: busy is not an earlier attempt, and costs nothing to ask again.
         let response = try await BackendClient.transcribe(
             fileURL: file, duration: 2, token: "upload-test-token", requestID: id, session: session
         )
@@ -108,8 +104,6 @@ struct TranscriptionModeTests {
         #expect(PendingUploadStub.shared.requests(for: id).count == 1)
     }
 
-    // MARK: Preferences
-
     @Test func savedModeDecodesSafely() throws {
         let unknown = try JSONDecoder().decode(
             DictationPreferences.self, from: Data(#"{"mode":"telepathy","liveModel":"gpt-transcribe"}"#.utf8)
@@ -154,8 +148,6 @@ struct TranscriptionModeTests {
         #expect(current.realtime?.models.map(\.id) == ["gpt-live-transcribe"])
     }
 
-    // MARK: Settings
-
     @Test func settingsExplainWhenAModelCannotStream() {
         let catalog = Self.catalog()
         for mode in [TranscriptionMode.afterRecording, .streaming] {
@@ -177,7 +169,6 @@ struct TranscriptionModeTests {
         #expect(TranscriptionModelSettingsView.note(for: .streaming, model: "whisper-1", in: withWhisper) == noStreaming)
         #expect(TranscriptionModelSettingsView.note(for: .afterRecording, model: "whisper-1", in: withWhisper) == nil)
 
-        // Automatic follows the service default, which may not stream either.
         let whisperByDefault = TranscriptionModelCatalog(defaultModel: "whisper-1", defaultModelName: "Whisper",
                                                          models: catalog.models + [whisper])
         #expect(TranscriptionModelSettingsView.note(for: .streaming, model: nil, in: whisperByDefault) == noStreaming)
@@ -196,7 +187,6 @@ struct TranscriptionModeTests {
     @Test func homeNamesTheModelNewRecordingsUse() {
         let catalog = Self.catalog()
         var preferences = DictationPreferences()
-        // Automatic names the model it stands for.
         #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
         #expect(TranscriptionQuickSettings.modelSummary(preferences, in: nil) == "Automatic")
 
@@ -204,13 +194,10 @@ struct TranscriptionModeTests {
         #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == "gpt-transcribe")
         #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "GPT Transcribe")
 
-        // A choice the service no longer lists reads as Automatic, as it records.
         preferences.model = "retired"
         #expect(TranscriptionQuickSettings.selection(preferences, in: catalog) == nil)
         #expect(TranscriptionQuickSettings.modelSummary(preferences, in: catalog) == "Auto · GPT Transcribe")
     }
-
-    // MARK: Helpers
 
     private static func transcriptJSON(id: String, transcript: String) throws -> String {
         let object: [String: Any] = [
@@ -254,9 +241,6 @@ struct TranscriptionModeTests {
     }
 }
 
-// MARK: - Doubles
-
-/// Replies for uploads, by request key.
 private final class PendingUploadStub: @unchecked Sendable {
     static let shared = PendingUploadStub()
 
@@ -285,7 +269,6 @@ private final class PendingUploadStub: @unchecked Sendable {
         }
     }
 
-    /// The last reply repeats.
     fileprivate func next(for key: String?) -> Reply? {
         guard let key else { return nil }
         return lock.withLock {

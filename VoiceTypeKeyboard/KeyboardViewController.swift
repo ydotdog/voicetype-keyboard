@@ -33,7 +33,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private let returnButton = UIButton(type: .system)
     private let deleteButton = UIButton(type: .system)
     private let nextKeyboardButton = UIButton(type: .system)
-    /// Letters, numbers and punctuation, shown while Full Access is off.
     let typingView = KeyboardTypingView()
     private let keyFeedback = UIImpactFeedbackGenerator(style: .light)
     private let actionFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -44,34 +43,23 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private var renderedUIState: KeyboardUIState?
     private var isKeyboardVisible = false
     private var activeDocumentIdentifier: UUID?
-    /// Records and transcribes inside the keyboard.
     private var localDictation: KeyboardLocalDictation?
-    /// The field a clip recorded here is typed into. Cleared when the user
-    /// moves to another field, so the text then only goes to History.
     private var localInsertionDocumentIdentifier: UUID?
-    /// What the clip being dictated has typed into the field so far.
     private var liveText = ""
-    /// False once the field no longer ends with `liveText`: the user typed or
-    /// moved the cursor, so the keyboard stops rewriting it.
     private var liveTextFollowsField = true
-    /// The field has shown this clip's text before the cursor at least once.
     private var liveTextSeenInField = false
-    /// When a press on the main control started a clip. A press held past
-    /// `holdToTalkThreshold` ends the clip on release; a quick tap leaves it
-    /// recording until the next tap.
-    private var pressStartedClipAt: TimeInterval?
+    private enum ActionPress: Equatable {
+        case none
+        case startedClip(TimeInterval)
+        case endedWhileHeld
+    }
+    private var actionPress: ActionPress = .none
     var holdToTalkThreshold: TimeInterval = 0.4
     private var keyboardHeightConstraint: NSLayoutConstraint?
     private var helperHeightConstraint: NSLayoutConstraint?
 
-    /// The clipboard the Paste key reads. Tests substitute a private named
-    /// pasteboard so they never read the shared one, which prompts.
     var pasteboard: UIPasteboard = .general
 
-    /// Whether there is text to paste, which is when the Paste key shows.
-    /// Asking whether the clipboard holds text does not read it, so iOS shows
-    /// no paste notice. Without Full Access the keyboard cannot see the
-    /// clipboard at all.
     private var clipboardHasText: Bool { hasFullAccess && pasteboard.hasStrings }
 
     private let palette = KeyboardPalette()
@@ -82,8 +70,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     isolated deinit {
-        // A host can tear down its extension without a disappearance callback.
-        // The run loop retains scheduled timers and display links even when their owner is gone.
         refreshTimer?.invalidate()
         waveformDisplayLink?.invalidate()
         deleteRepeatTimer?.invalidate()
@@ -93,7 +79,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         }
     }
 
-    /// What recording inside the keyboard runs on. Tests substitute their own.
     func makeLocalDictationEnvironment() -> KeyboardLocalDictation.Environment {
         .live
     }
@@ -102,9 +87,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         localDictation?.phase ?? .idle
     }
 
-    /// A clip is under way here, or one can start. Otherwise the main
-    /// control is the link that opens the app, to sign in or allow the
-    /// microphone.
     private var dictatesLocally: Bool {
         guard hasFullAccess else { return false }
         return localPhase != .idle || localDictation?.isAvailable == true
@@ -112,8 +94,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // The big VoiceType control is the dictation key. Declaring it hides
-        // the system dictation microphone below the keyboard.
         hasDictationKey = true
         styleTraitRegistration = registerForTraitChanges([UITraitUserInterfaceStyle.self]) {
             (controller: KeyboardViewController, _: UITraitCollection) in
@@ -145,17 +125,17 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        if !liveText.isEmpty, !(textDocumentProxy.documentContextBeforeInput ?? "").isEmpty {
+            liveTextSeenInField = true
+        }
         refreshKeyboardState()
         updateTypingShift()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // Send it again once on screen. The host records the flag on its
-        // current keyboard, which can still be the previous one at load time.
         hasDictationKey = true
         isKeyboardVisible = true
-        // The app cannot ask iOS about Full Access; this is how it learns.
         if hasFullAccess { KeyboardPresenceStore.recordFullAccess() }
         refreshKeyboardState()
         updateTypingShift()
@@ -177,7 +157,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         stopDeleteRepeat()
         stopRefreshing()
         resetWaveform()
-        pressStartedClipAt = nil
+        actionPress = .none
         localInsertionDocumentIdentifier = nil
         localDictation?.keyboardWillDisappear()
     }
@@ -198,11 +178,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func setupKeyboard() {
-        // Match the system keyboard exactly by rendering the real keyboard
-        // material (UIInputView with the .keyboard style) behind everything and
-        // keeping every other layer transparent. A hardcoded color can never
-        // match the translucent system background, which is what produced the
-        // visible color seams against the system keyboard chrome and top edge.
         view.backgroundColor = .clear
         view.isOpaque = false
         view.clipsToBounds = false
@@ -244,8 +219,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         applyPalette()
     }
 
-    /// Without Full Access iOS gives the keyboard no microphone and no
-    /// network, so it cannot dictate. It types instead.
     private func setupTypingView() {
         typingView.isHidden = true
         contentView.addSubview(typingView)
@@ -347,10 +320,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func setupActionArea() {
-        // The prompt previews the words heard so far while a clip is recorded
-        // live or transcribes.
-        // It shares the brand row, so it never changes the keyboard's height,
-        // and it truncates from the front to keep the newest words in view.
         promptLabel.font = .systemFont(ofSize: 15, weight: .regular)
         promptLabel.textColor = palette.inkSoft
         promptLabel.textAlignment = .natural
@@ -359,7 +328,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         promptLabel.isHidden = true
         promptLabel.accessibilityIdentifier = "keyboard.partialTranscript"
         promptLabel.accessibilityLabel = "Heard so far"
-        // Yield to the wordmark: the preview stretches and truncates, never the brand.
         promptLabel.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
         promptLabel.setContentCompressionResistancePriority(.defaultLow - 1, for: .horizontal)
         promptLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -412,8 +380,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         waveformView.setContentHuggingPriority(.required, for: .horizontal)
         waveformView.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        // Normal states need no footnote. Keep failures/permission guidance
-        // visible and accessible instead of hiding actionable errors.
         helperLabel.font = .systemFont(ofSize: 13, weight: .medium)
         helperLabel.textColor = palette.muted
         helperLabel.textAlignment = .center
@@ -424,9 +390,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         helperLabel.accessibilityIdentifier = "keyboard.helper"
         contentView.addSubview(helperLabel)
 
-        // The control keeps its phone width on compact keyboards and grows with
-        // wider ones (the open iPhone Duo, iPad, landscape) up to a cap, so it
-        // stays a comfortable target instead of a small island in a wide row.
         let actionProportionalWidth = actionControl.widthAnchor.constraint(equalTo: contentView.widthAnchor, multiplier: 0.45)
         actionProportionalWidth.priority = .defaultHigh - 10
         let actionMinimumWidth = actionControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 224)
@@ -485,7 +448,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         pasteButton.accessibilityHint = "Inserts the text on the clipboard."
         installKeyPressFeedback(on: pasteButton)
         pasteButton.addTarget(self, action: #selector(pasteTapped), for: .touchUpInside)
-        // Below its width constraint, which yields to the stack only while hidden.
         pasteButton.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         pasteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -498,16 +460,12 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         bottomRow.addArrangedSubview(returnButton)
         bottomRow.addArrangedSubview(deleteButton)
 
-        // UIStackView gives hidden arranged views a required zero width.
         let globeWidth = nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44)
         globeWidth.priority = UILayoutPriority(999)
         let pasteWidth = pasteButton.widthAnchor.constraint(equalToConstant: 44)
         pasteWidth.priority = UILayoutPriority(999)
         pasteButton.isHidden = true
         pasteButton.alpha = 0
-        // Return yields width before any 44 pt key does on narrow keyboards
-        // that also show their own globe key. On wide keyboards it grows with
-        // the row, up to a cap.
         let returnProportionalWidth = returnButton.widthAnchor.constraint(equalTo: contentView.widthAnchor, multiplier: 0.28)
         returnProportionalWidth.priority = .defaultHigh - 10
         let returnPreferredWidth = returnButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 160)
@@ -534,8 +492,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func setupOpenAppLink() {
-        // A real user-tapped SwiftUI Link uses the system URL action. Keep it
-        // beside the UIKit control, whose hitTest intentionally captures taps.
         let controller = UIHostingController(rootView: makeOpenAppLink())
         openAppController = controller
         addChild(controller)
@@ -597,11 +553,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         actionFeedback.prepare()
     }
 
-    // Haptics inside a keyboard extension only fire when the user has granted
-    // "Allow Full Access". With it on, the pre-prepared impact generator is the
-    // reliable signal; the input click and system actuation are supplements.
-    // (The old code created a throwaway generator and fired it the same instant
-    // it was prepared, which the Taptic Engine drops, so it added nothing.)
     private func playKeyFeedback(intensity: CGFloat = 0.85) {
         keyFeedback.impactOccurred(intensity: intensity)
         keyFeedback.prepare()
@@ -736,8 +687,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         advanceWaveformFrame(dt: dt)
     }
 
-    /// Reads the latest real audio sample (throttled to ~120 Hz max) and steps
-    /// the frame-synchronized waveform physics. Exposed internally for tests.
     func advanceWaveformFrame(dt: TimeInterval = 1.0 / 60.0) {
         guard shouldShowLiveWaveform else {
             stopWaveformDisplayLink()
@@ -767,7 +716,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     @discardableResult
     private func ingestLatestWaveformSample(allowInitialStep: Bool) -> Bool {
         guard localPhase == .recording, let sample = localDictation?.levelSample else {
-            // A stalled producer must not leave a frozen "live" sound signal.
             resetWaveform()
             return false
         }
@@ -829,8 +777,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     private func visibleDocumentIdentifier() -> UUID? {
         guard isKeyboardVisible, viewIfLoaded?.window != nil else { return nil }
-        // Do not read textDocumentProxy.documentIdentifier in Swift: UIKit may
-        // return nil during startup/field changes despite its nonnull contract.
         return VTKeyboardDocumentIdentifier(self) as UUID?
     }
 
@@ -859,7 +805,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         case .continue: title = "continue"
         default: title = "return"
         }
-        // This runs on every state refresh; only touch the button on change.
         guard returnButton.title(for: .normal) != title else { return }
         returnButton.setTitle(title, for: .normal)
         returnButton.accessibilityLabel = title.capitalized
@@ -875,6 +820,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             showsPaste: clipboardHasText,
             notice: actionNotice?.text,
             localPhase: localPhase,
+            canStopWaiting: localDictation?.canStopWaiting == true,
             dictatesLocally: dictatesLocally
         )
         guard force || uiState != renderedUIState else { return }
@@ -888,10 +834,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         let hasDocumentContext = activeDocumentIdentifier != nil
         let dictatesLocally = uiState.dictatesLocally
         let localPhase = uiState.localPhase
-        // Not signed in, or the microphone isn't allowed yet: the app fixes both.
         let microphoneOff = hasFullAccess && !dictatesLocally
         openAppController?.view.isHidden = !microphoneOff
-        // Full Access off: the typing keys take the whole keyboard.
         let typing = !uiState.hasFullAccess
         if typing, typingView.isHidden {
             typingView.reset()
@@ -903,9 +847,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         bottomRow.isHidden = typing
         actionControl.isHidden = microphoneOff || typing
         let needsDocument = dictatesLocally && localPhase == .idle
-        let isBusy = localPhase == .transcribing && localDictation?.canStopWaiting != true
-        // A finger still holding the control must be able to let go of it.
-        actionControl.isEnabled = pressStartedClipAt != nil
+        let isBusy = localPhase == .transcribing && !uiState.canStopWaiting
+        actionControl.isEnabled = actionPress != .none
             || (!isBusy && (!needsDocument || hasDocumentContext) && !microphoneOff)
         returnButton.isEnabled = hasDocumentContext
         deleteButton.isEnabled = hasDocumentContext
@@ -914,8 +857,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         let helperText = actionNotice?.text ?? defaultHelperText()
         helperLabel.text = actionNotice?.text
         helperLabel.isHidden = typing || actionNotice?.text.isEmpty != false
-        // Reserve explanation space only when it is actually needed. Normal
-        // recording stays compact, with the waveform near the keyboard center.
         let showsNotice = !helperLabel.isHidden
         helperHeightConstraint?.constant = showsNotice ? 32 : 0
         keyboardHeightConstraint?.constant = typing
@@ -928,10 +869,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         } else if localPhase == .starting {
             setStatusAction(systemName: "mic.fill", title: "Starting", accessibilityLabel: "Starting recording", tintColor: palette.live)
         } else if localPhase == .transcribing {
-            // The moment the user taps Stop we leave the recording look behind and
-            // show the processing state. Long clips can take a while to
-            // transcribe, so the user must never be left staring at the
-            // "recording" wave wondering if it is still capturing.
             setStatusAction(systemName: "waveform", title: "Transcribing",
                             accessibilityLabel: localDictation?.canStopWaiting == true ? "Transcribing. Tap to stop waiting" : "Transcribing",
                             tintColor: palette.live)
@@ -950,11 +887,8 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         }
     }
 
-    /// Text heard so far goes straight into the field and is rewritten as the
-    /// provider revises it; the final, corrected text replaces it. The strip
-    /// above the keys shows it only when the field cannot take it.
     private func updatePartialPreview() {
-        var text = localPhase != .idle ? localDictation?.partialText ?? "" : ""
+        var text = hasFullAccess && localPhase != .idle ? localDictation?.partialText ?? "" : ""
         let target = localInsertionDocumentIdentifier
         if !text.isEmpty, hasFullAccess, let target, target == activeDocumentIdentifier,
            target == visibleDocumentIdentifier(),
@@ -973,11 +907,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         liveTextSeenInField = false
     }
 
-    /// The whole text to type for a partial. A long clip's partial carries
-    /// only its end, marked with a leading "…": that end is joined onto what is
-    /// already typed, so the start of the dictation is never deleted. When the
-    /// two cannot be lined up the typed text stays as it is until the final
-    /// transcript replaces it.
     static func liveDraft(partial: String, typed: String) -> String {
         guard partial.hasPrefix("…") else { return partial }
         let tail = partial.dropFirst()
@@ -986,8 +915,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         return String(typed[..<match.lowerBound] + tail)
     }
 
-    /// Removes draft text typed by this clip when it ends without a
-    /// transcript, unless the user already edited the field.
     private func removeLiveText() {
         if !liveText.isEmpty {
             _ = typeLive("")
@@ -995,8 +922,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         resetLiveText()
     }
 
-    /// Replaces what this clip has typed with `text`, touching only the part
-    /// that changed. Returns false when the field has moved on without it.
     @discardableResult
     private func typeLive(_ text: String) -> Bool {
         guard liveTextFollowsField else { return false }
@@ -1005,9 +930,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         if !previous.isEmpty {
             let before = textDocumentProxy.documentContextBeforeInput ?? ""
             let overlap = min(before.count, previous.count)
-            // A selection would be deleted by the rewrite. Nothing before the
-            // cursor means it moved or the field was cleared, unless this
-            // field never reports its text at all.
             let moved = !(textDocumentProxy.selectedText ?? "").isEmpty
                 || (before.isEmpty ? liveTextSeenInField : before.suffix(overlap) != previous.suffix(overlap))
             guard !moved else {
@@ -1017,15 +939,16 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             if !before.isEmpty { liveTextSeenInField = true }
         }
         let shared = zip(previous, text).prefix { $0 == $1 }.count
-        // Inserting calls back into this controller; it must already see the new text.
         liveText = text
         for _ in 0..<(previous.count - shared) { textDocumentProxy.deleteBackward() }
         let addition = String(text.dropFirst(shared))
         if !addition.isEmpty { textDocumentProxy.insertText(addition) }
+        if !liveText.isEmpty, !(textDocumentProxy.documentContextBeforeInput ?? "").isEmpty {
+            liveTextSeenInField = true
+        }
         return true
     }
 
-    /// The finished transcript takes the place of whatever was typed while speaking.
     private func typeFinal(_ text: String) {
         if liveText.isEmpty {
             textDocumentProxy.insertText(text)
@@ -1043,7 +966,7 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         showsWave: Bool = false
     ) {
         actionControl.backgroundColor = palette.keySurface
-        actionControl.layer.borderColor = tintColor.withAlphaComponent(0.22).cgColor
+        actionControl.layer.borderColor = tintColor.resolvedColor(with: traitCollection).withAlphaComponent(0.22).cgColor
         actionControl.layer.borderWidth = 1
         actionControl.accessibilityLabel = accessibilityLabel
         if showsWave {
@@ -1083,17 +1006,15 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         return "Open VoiceType to sign in and allow the microphone."
     }
 
-    // MARK: Press and hold, or tap
-
-    /// Pressing starts a clip straight away, so holding the control and
-    /// letting go dictates in one gesture. A quick tap still toggles.
     @objc private func actionPressed() {
-        pressStartedClipAt = nil
+        actionPress = .none
         updateDocumentContext()
         guard localPhase == .idle, dictatesLocally else { return }
         noticeClearTask?.cancel()
         actionNotice = nil
-        if startClip() { pressStartedClipAt = ProcessInfo.processInfo.systemUptime }
+        if startClip() {
+            actionPress = localPhase == .idle ? .endedWhileHeld : .startedClip(ProcessInfo.processInfo.systemUptime)
+        }
         updateUI()
     }
 
@@ -1106,17 +1027,19 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     }
 
     private func actionReleased(inside: Bool) {
-        guard let startedAt = pressStartedClipAt else {
-            // No press began a clip: a tap that stops one, an accessibility
-            // activation, or a state where there is nothing to start.
+        switch actionPress {
+        case .none:
             if inside { actionTapped() }
-            return
+        case .endedWhileHeld:
+            actionPress = .none
+            updateUI(force: true)
+        case let .startedClip(startedAt):
+            actionPress = .none
+            if ProcessInfo.processInfo.systemUptime - startedAt >= holdToTalkThreshold {
+                stopClip()
+            }
+            updateUI(force: true)
         }
-        pressStartedClipAt = nil
-        if ProcessInfo.processInfo.systemUptime - startedAt >= holdToTalkThreshold {
-            stopClip()
-        }
-        updateUI(force: true)
     }
 
     @discardableResult
@@ -1130,7 +1053,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
     private func stopClip() {
         guard localPhase == .starting || localPhase == .recording else { return }
-        // The text follows the field where the user finished the clip.
         updateDocumentContext()
         localInsertionDocumentIdentifier = activeDocumentIdentifier
         localDictation?.finish()
@@ -1139,15 +1061,13 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private func finishLocalClip(_ outcome: KeyboardLocalDictation.Outcome) {
         let target = localInsertionDocumentIdentifier
         localInsertionDocumentIdentifier = nil
-        pressStartedClipAt = nil
+        if case .startedClip = actionPress {
+            actionPress = .endedWhileHeld
+        }
         let canEditTargetField = hasFullAccess && target != nil
             && visibleDocumentIdentifier() == target && activeDocumentIdentifier == target
         switch outcome {
         case let .transcript(text, userID):
-            // Only into the field the clip was finished in. Anywhere else the
-            // text is in History, where the user can copy it. And only while
-            // the app is still on the account that dictated it: its draft is
-            // taken out of the field otherwise.
             if canEditTargetField {
                 if localDictation?.isCurrentAccount(userID) == true {
                     typeFinal(text)
@@ -1202,8 +1122,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
             showNotice("Allow Full Access to paste from VoiceType Keyboard.")
             return
         }
-        // Read the clipboard only for this explicit tap. Keyboards have no
-        // paste command on the text proxy, so the text is inserted directly.
         guard pasteboard.hasStrings, let text = pasteboard.string, !text.isEmpty else {
             showNotice("The clipboard has no text to paste.")
             return
@@ -1211,8 +1129,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         textDocumentProxy.insertText(text)
     }
 
-    /// The Paste key takes its place in the bottom row only while there is
-    /// text to paste; the other keys close up when it leaves.
     private func setPasteKeyShown(_ shown: Bool) {
         guard pasteButton.isHidden == shown else { return }
         let change = {
@@ -1240,8 +1156,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
         }
     }
 
-    /// State changes clear only the status notices that describe them. A
-    /// timed notice stays until its own timer ends.
     private func clearStatusNotice() {
         if case .status = actionNotice { actionNotice = nil }
     }
@@ -1352,12 +1266,10 @@ private struct KeyboardUIState: Equatable {
     let showsPaste: Bool
     let notice: String?
     let localPhase: KeyboardLocalDictation.Phase
+    let canStopWaiting: Bool
     let dictatesLocally: Bool
 }
 
-/// A status notice explains the keyboard's state and clears when that state
-/// resolves. A timed notice, from `showNotice`, clears on its own timer, a
-/// newer notice or the user's next tap of the main control.
 private enum KeyboardNotice: Equatable {
     case status(String)
     case timed(String)
@@ -1620,7 +1532,6 @@ final class KeyboardAudioWaveformView: UIView {
     func step(dt rawDT: TimeInterval) {
         let dt = min(1.0 / 20.0, max(1.0 / 240.0, rawDT.isFinite ? rawDT : 1.0 / 60.0))
 
-        // Fast attack for instant vocal onset; smooth, gentle release when pausing.
         let envelopeTau = targetLevel > currentEnvelope ? 0.020 : 0.115
         let envelopeAlpha = CGFloat(1 - exp(-dt / envelopeTau))
         currentEnvelope += (targetLevel - currentEnvelope) * envelopeAlpha
@@ -1636,8 +1547,6 @@ final class KeyboardAudioWaveformView: UIView {
             pushHistory(instantEnergy)
         }
 
-        // Phase advances strictly proportionally to measured voice energy and
-        // freezes cleanly during silence — never producing idle fake motion.
         if currentEnvelope > 0.008 {
             let phaseStep = CGFloat(dt) * (5.2 + 7.8 * currentEnvelope)
             speechPhase = (speechPhase + phaseStep).truncatingRemainder(dividingBy: .pi * 2)

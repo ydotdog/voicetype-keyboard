@@ -1,16 +1,10 @@
 import SwiftUI
 
-/// The widest a page's content grows. A wider window keeps the page centered,
-/// so the compact layout expands on the open iPhone Duo and on iPad instead of
-/// stretching from edge to edge.
 enum PageWidth {
-    /// One reading column.
     static let reading: CGFloat = 720
-    /// A page that divides into two columns.
     static let wide: CGFloat = 960
 }
 
-/// The scrolling, centered container that every tab's page shares.
 struct TabPage<Content: View>: View {
     var maxWidth: CGFloat = PageWidth.reading
     @ViewBuilder var content: Content
@@ -27,22 +21,13 @@ struct TabPage<Content: View>: View {
     }
 }
 
-/// A page's primary and secondary content: one column in a compact window, the
-/// same views side by side once each column can be as wide as a phone.
-///
-/// The closed iPhone Duo and a portrait iPhone stack the two groups in order.
-/// The open iPhone Duo in landscape, an iPad and a landscape iPhone show them
-/// as two even columns, so unfolding the device widens the page rather than
-/// rearranging it.
 struct PageColumns<Primary: View, Secondary: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    /// The gap between the views in a group, and between the stacked groups.
     var spacing: CGFloat = 24
     @ViewBuilder var primary: Primary
     @ViewBuilder var secondary: Secondary
 
     var body: some View {
-        // Accessibility text sizes wrap too hard in a half-width column.
         AdaptiveColumns(
             minimumColumnsWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : AdaptiveColumns.phoneColumnsWidth,
             rowSpacing: spacing
@@ -55,16 +40,9 @@ struct PageColumns<Primary: View, Secondary: View>: View {
     }
 }
 
-/// Places its subviews in equal columns when the proposed width reaches
-/// `minimumColumnsWidth`, and stacks them from the top otherwise.
-///
-/// The choice depends only on the proposed width, so measuring and placing
-/// always agree, and the layout never asks which device it is running on.
 struct AdaptiveColumns: Layout {
-    /// Two columns that are each at least as wide as the content of a compact iPhone.
     static let phoneColumnsWidth: CGFloat = 640
 
-    /// The narrowest container that shows columns. `.infinity` always stacks.
     var minimumColumnsWidth: CGFloat = AdaptiveColumns.phoneColumnsWidth
     var columnSpacing: CGFloat = 32
     var rowSpacing: CGFloat = 24
@@ -104,23 +82,15 @@ struct AdaptiveColumns: Layout {
         }
     }
 
-    /// The width of each column, or `nil` when the subviews stack.
     private func columnWidth(in width: CGFloat?, count: Int) -> CGFloat? {
         guard count > 1, let width, width.isFinite, width >= minimumColumnsWidth else { return nil }
         return (width - columnSpacing * CGFloat(count - 1)) / CGFloat(count)
     }
 }
 
-/// A toolbar button that carries an icon as well as a title.
-///
-/// The system can move a bar item onto a vertical bar, such as the side bar of
-/// iPhone Duo, only when the item has both. A bar shows the icon alone and
-/// fills the button that confirms a sheet with a tint; here that is the green
-/// of the app's primary controls, not the asset catalog's accent color.
 struct ToolbarActionButton: View {
     let title: LocalizedStringKey
     let systemImage: String
-    /// Whether the button confirms the sheet, as Done and Save do.
     var confirms = false
     let action: () -> Void
 

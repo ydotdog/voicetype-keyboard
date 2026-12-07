@@ -14,8 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("xcrun"), reason="requires Apple Swift SDK")
 def test_shared_transcript_history() -> None:
-    # Shadow UserDefaults to exercise production encoding and history logic
-    # without accessing the user's actual app group or preferences.
     harness = r'''
 import Foundation
 

@@ -4,10 +4,8 @@ import WebKit
 
 enum KeyboardVoiceCaptureEvent {
     case started(sampleRate: Double)
-    /// Mono 16-bit little-endian samples.
     case samples(Data)
     case stopped
-    /// `unavailable` means the microphone could not be opened here at all.
     case failed(unavailable: Bool, message: String)
 }
 
@@ -15,20 +13,10 @@ enum KeyboardVoiceCaptureEvent {
 protocol KeyboardVoiceCapturing: AnyObject {
     var onEvent: ((KeyboardVoiceCaptureEvent) -> Void)? { get set }
     func start()
-    /// Ends the recording and reports `.stopped` once the microphone is released.
     func stop()
-    /// Releases the microphone and reports nothing.
     func cancel()
 }
 
-/// Records inside the keyboard, without switching to the app.
-///
-/// A keyboard extension cannot open the microphone through AVFoundation. A web
-/// page can: WebKit captures in its own process under the containing app's
-/// microphone permission, so a tiny page inside the keyboard records and hands
-/// the samples over. This is how other voice keyboards dictate without leaving
-/// the host app. It is not a documented contract, so every failure here is
-/// reported and the next tap starts over.
 @MainActor
 final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDelegate, WKNavigationDelegate {
     var onEvent: ((KeyboardVoiceCaptureEvent) -> Void)?
@@ -72,6 +60,7 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         startTimer = timer(after: Self.startTimeout) { capture in
             guard capture.generation == generation, capture.isActive, !capture.hasStarted else { return }
             capture.run("cancel()")
+            capture.discardWebView()
             capture.fail(unavailable: true, message: "Timeout: the microphone did not start")
         }
         if pageLoaded { run("start(\(generation))") }
@@ -150,14 +139,11 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        // Nothing the page does is kept: no cookies, caches or site data.
         configuration.websiteDataStore = .nonPersistent()
         let proxy = MessageProxy(target: self)
         configuration.userContentController.add(proxy, name: "capture")
         messageProxy = proxy
 
-        // WebKit only captures for a page that is part of a visible view
-        // hierarchy, so the view stays on screen but far too faint to see.
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), configuration: configuration)
         webView.alpha = 0.02
         webView.isOpaque = false
@@ -169,8 +155,6 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         host.insertSubview(webView, at: 0)
         self.webView = webView
         pageLoaded = false
-        // The page needs a secure origin to be offered the microphone. The
-        // address is never loaded: `.invalid` cannot resolve.
         webView.loadHTMLString(Self.page, baseURL: URL(string: "https://keyboard-capture.voicetype.invalid/"))
         return true
     }
@@ -192,8 +176,6 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
             hasStarted = true
             startTimer?.invalidate()
             startTimer = nil
-            // The page releases the microphone by itself when these stop, so a
-            // keyboard that iOS suspends or ends never leaves it open.
             pingTimer = timer(after: 1, repeats: true) { $0.run("ping()") }
             onEvent?(.started(sampleRate: rate))
         case "pcm":
@@ -203,15 +185,13 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         case "stopped":
             finishStop()
         case "error":
-            // Refused or missing before the first sample means this route does
-            // not work here. A failure mid-recording is just a lost recording.
-            fail(unavailable: !hasStarted, message: message["message"] as? String ?? "Error")
+            let unavailable = !hasStarted
+            if unavailable { discardWebView() }
+            fail(unavailable: unavailable, message: message["message"] as? String ?? "Error")
         default:
             break
         }
     }
-
-    // MARK: WKUIDelegate
 
     func webView(
         _ webView: WKWebView,
@@ -220,13 +200,12 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         type: WKMediaCaptureType,
         decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
     ) {
-        // Only this keyboard's own page, and only the microphone. The user
-        // already granted VoiceType the microphone; a second prompt could not
-        // even be shown inside a keyboard.
-        decisionHandler(type == .microphone && frame.isMainFrame && isActive ? .grant : .deny)
+        let grant = type == .microphone && frame.isMainFrame && isActive
+        decisionHandler(grant ? .grant : .deny)
+        if !grant && type == .microphone && frame.isMainFrame {
+            discardWebView()
+        }
     }
-
-    // MARK: WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageLoaded = true
@@ -266,8 +245,6 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         }
     }
 
-    /// Captures the microphone and posts 16-bit samples. `id` is the native
-    /// side's generation, so events from a superseded start are dropped.
     private static let page = """
     <!doctype html><html><head><meta charset="utf-8"></head><body><script>
     var gen = 0, stream = null, ctx = null, node = null, src = null, mute = null, lastPing = 0, watchdog = null;
@@ -287,11 +264,17 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw { name: 'NotSupportedError', message: 'no microphone access' };
         var s = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
         if (gen !== id) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
-        stream = s;
         var AC = window.AudioContext || window.webkitAudioContext;
-        try { ctx = new AC({ sampleRate: 16000 }); } catch (e) { ctx = new AC(); }
-        await ctx.resume();
-        if (gen !== id) { release(); return; }
+        var c;
+        try { c = new AC({ sampleRate: 16000 }); } catch (e) { c = new AC(); }
+        await c.resume();
+        if (gen !== id) {
+          s.getTracks().forEach(function (t) { t.stop(); });
+          try { c.close(); } catch (e) {}
+          return;
+        }
+        stream = s;
+        ctx = c;
         src = ctx.createMediaStreamSource(s);
         node = ctx.createScriptProcessor(ctx.sampleRate > 24000 ? 1024 : 512, 1, 1);
         mute = ctx.createGain(); mute.gain.value = 0;
@@ -319,8 +302,6 @@ final class KeyboardWebVoiceCapture: NSObject, KeyboardVoiceCapturing, WKUIDeleg
     """
 }
 
-/// Writes the captured samples as the same kind of AAC file the app records,
-/// and measures them for the keyboard's waveform.
 final class KeyboardClipWriter {
     private var file: AVAudioFile?
     private let format: AVAudioFormat
@@ -372,7 +353,6 @@ final class KeyboardClipWriter {
         )
     }
 
-    /// The file is only complete once it is closed.
     func close() {
         file = nil
     }

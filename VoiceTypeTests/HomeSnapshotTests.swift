@@ -4,8 +4,6 @@ import UIKit
 import XCTest
 @testable import VoiceType
 
-/// Renders the production screens with inert, test-only data and callbacks.
-/// No authentication, microphone action, or live service is invoked.
 @MainActor
 final class HomeSnapshotTests: XCTestCase {
     private static let microphoneStates: [MicrophoneAccess] = [.undetermined, .denied, .granted]
@@ -93,7 +91,6 @@ final class HomeSnapshotTests: XCTestCase {
         preferences.remember("Kyle Qi", learned: true)
         preferences.remember("VoiceType")
         DictationPreferencesStore.save(preferences, userID: userID)
-        // A new account, so neither fix is already saved.
         let learnerID = "snapshot-correction-\(UUID().uuidString)"
         DictationPreferencesStore.save(DictationPreferences(languages: preferences.languages), userID: learnerID)
         defer {
@@ -104,7 +101,6 @@ final class HomeSnapshotTests: XCTestCase {
         for (suffix, width, scheme) in [("narrow", CGFloat(320), ColorScheme.light), ("dark", CGFloat(430), ColorScheme.dark)] {
             try await capture(DictationSettingsView(userID: userID), tab: .settings,
                 name: "dictation-\(suffix)", width: width, height: 880, scheme: scheme, standalone: true)
-            // Suggestions are computed off the main thread after the view appears.
             try await capture(TranscriptCorrectionView(snapshot: snapshot, userID: learnerID, draft: "明天和龚玥在衢州见面。", onSave: {}), tab: .history,
                 name: "correction-\(suffix)", width: width, height: 880, scheme: scheme, standalone: true, delay: .seconds(2))
         }
@@ -152,7 +148,6 @@ final class HomeSnapshotTests: XCTestCase {
             try await capture(TranscriptionModelSettingsView(userID: userID, catalog: liveCatalog, refreshCatalog: { liveCatalog }), tab: .settings,
                 name: "models-live-\(suffix)", width: width, height: 1500, scheme: scheme, standalone: true)
         }
-        // An older or switched-off service: Live explains that it uploads.
         try await capture(TranscriptionModelSettingsView(userID: userID, catalog: catalog, refreshCatalog: { catalog }), tab: .settings,
             name: "models-live-unavailable-narrow", width: 320, height: 880, scheme: .light, standalone: true)
     }
@@ -192,8 +187,6 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
-    /// Home with the transcription mode and model rows, for an upload mode
-    /// and for Live, which adds a row.
     func testCaptureHomeTranscriptionChoices() async throws {
         let catalogKey = "transcriptionModelCatalog.v1"
         let savedCatalog = UserDefaults.standard.data(forKey: catalogKey)
@@ -240,12 +233,6 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
-    /// Approximate iPhone Duo window sizes in points: closed, open in portrait,
-    /// open in landscape, and half of the open display in each orientation.
-    /// Apple publishes no point sizes. These are its App Store screenshot sizes
-    /// (1398 × 2034 px for the outer display, 2007 × 2853 px for the inner one)
-    /// divided by 3. The simulator here has no iPhone Duo, so these check how
-    /// the layouts respond to the sizes, not to the device.
     private static let duoSizes: [(name: String, width: CGFloat, height: CGFloat)] = [
         ("duo-closed", 466, 678),
         ("duo-open-portrait", 669, 951),
@@ -287,7 +274,6 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
-    /// Every screen of the first-run guide, in the states a new user meets.
     func testCaptureOnboardingSteps() async throws {
         let account = AccountStore(backend: SnapshotAccountBackend())
         let store = StoreKitService()
@@ -299,7 +285,6 @@ final class HomeSnapshotTests: XCTestCase {
         func keyboard(_ time: Double, done: Bool = false) -> KeyboardStepContent {
             KeyboardStepContent(isComplete: done, showsManualConfirm: true, demoTime: time, openSettings: {}, confirmManually: {})
         }
-        // The demos are drawn from a time, so each picture is one moment of the loop.
         for time in [0.9, 1.75] {
             try await step(MicrophoneStepContent(access: .undetermined, demoTime: time, allow: {}), name: "microphone-\(time)")
         }
@@ -313,7 +298,6 @@ final class HomeSnapshotTests: XCTestCase {
         try await step(keyboard(4.4), name: "keyboard-zoomed", width: 320, height: 568)
         try await step(keyboard(4.4), name: "keyboard-accessibility", typeSize: .accessibility3)
         try await step(CreditStepContent(store: store, account: account), name: "credit")
-        // The keyboard covers the lower part of the screen in this step.
         for (name, phase, time) in [("switching", TryItPhase.switching, 1.2), ("switched", .switching, 2.2), ("stuck", .stuck, 1.2),
                                     ("ready", .ready, 1.15), ("talking", .ready, 3.2)] {
             try await step(TryItPreview(phase: phase, demoTime: time), name: "try-\(name)", height: 500)
@@ -322,7 +306,6 @@ final class HomeSnapshotTests: XCTestCase {
                        name: "try-success")
         try await step(TryItPreview(phase: .switching, demoTime: 1.2), name: "try-switching-zoomed", width: 320, height: 300)
 
-        // The whole guide with its progress bar, on the keyboard step.
         let suite = "onboarding-snapshot-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -362,7 +345,6 @@ final class HomeSnapshotTests: XCTestCase {
                           typeSize: .accessibility3)
     }
 
-    /// The toast belongs to the tab's content, so it sits above the tab bar.
     func testCaptureToastInsideTab() async throws {
         let history = HistoryContent(
             history: [TranscriptSnapshot(id: "snapshot-success", text: "Let's meet at ten tomorrow. I'll bring the notes.",
@@ -381,20 +363,10 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
-    /// The longest `testCaptureAtSceneSize` leaves each page on the simulator's
-    /// screen while a script takes a screenshot of the display, from the
-    /// environment variable `UI_ON_SCREEN_SECONDS`. Nil in a normal test run.
     private static let onScreenSeconds: Double? = ProcessInfo.processInfo.environment["UI_ON_SCREEN_SECONDS"].flatMap { Double($0) }
 
-    /// Whether `testCaptureAtSceneSize` repeats its pages with the scene turned to
-    /// landscape, from the environment variable `UI_TURN_SCENE`. False in a
-    /// normal test run, so that no other test runs in a turned scene.
     private static let turnsScene = ProcessInfo.processInfo.environment["UI_TURN_SCENE"] == "1"
 
-    /// Renders the pages in a window as large as the scene the system gave the
-    /// app, with the system's safe areas. The sizes above imitate a device; this
-    /// shows the pages the way the simulator the tests run on lays them out, in
-    /// the posture and orientation it is in.
     func testCaptureAtSceneSize() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         try describe(scene, name: "scene")
@@ -410,9 +382,6 @@ final class HomeSnapshotTests: XCTestCase {
         _ = try await turn(scene, toLandscape: false)
     }
 
-    /// Asks the system to turn the scene to landscape or back to portrait, the way
-    /// it turns when the device is turned on its side, and waits until it has.
-    /// Returns false when the scene has not turned in time.
     private func turn(_ scene: UIWindowScene, toLandscape landscape: Bool) async throws -> Bool {
         let orientations: UIInterfaceOrientationMask = landscape ? .landscapeRight : .portrait
         scene.requestGeometryUpdate(UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: orientations)) { @Sendable error in
@@ -423,7 +392,6 @@ final class HomeSnapshotTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
             let size = scene.coordinateSpace.bounds.size
             if scene.effectiveGeometry.interfaceOrientation.isLandscape == landscape, (size.width > size.height) == landscape {
-                // Lets the turn's animation end before a page is laid out.
                 try await Task.sleep(for: .seconds(1))
                 return true
             }
@@ -431,8 +399,6 @@ final class HomeSnapshotTests: XCTestCase {
         return false
     }
 
-    /// Renders the app's pages in a window as large as `scene`. Each image is
-    /// named `prefix` followed by its page.
     private func captureScenePages(in scene: UIWindowScene, prefix: String) async throws {
         let size = scene.coordinateSpace.bounds.size
 
@@ -480,8 +446,6 @@ final class HomeSnapshotTests: XCTestCase {
                                                             hasLoadedBalance: true, balanceUSDMicros: 1_000_000),
                                balanceText: "100,000 credits", allowMicrophone: {}, addCredit: {}, close: {}),
             tab: .home, name: "setup", standalone: true)
-        // The app presents these three as sheets. Here each fills the window, which
-        // is enough to show where the system puts their bar buttons.
         try await page(DictationSettingsView(userID: userID), tab: .settings, name: "dictation", standalone: true)
         try await page(TranscriptCorrectionView(snapshot: transcript, userID: userID, draft: transcript.text, onSave: {}), tab: .history,
                        name: "correction", standalone: true, delay: .seconds(2))
@@ -489,9 +453,6 @@ final class HomeSnapshotTests: XCTestCase {
                        name: "models", standalone: true)
     }
 
-    /// Records the scene the test host runs in: its size, safe areas and size
-    /// classes. The images of `testCaptureAtSceneSize` are read against these.
-    /// The report is the file `voicetype-` followed by `name`.
     private func describe(_ scene: UIWindowScene, name: String) throws {
         let window = UIWindow(windowScene: scene)
         window.frame = scene.coordinateSpace.bounds
@@ -533,8 +494,6 @@ final class HomeSnapshotTests: XCTestCase {
         lines.append("vertical size class: \(sizeClassName(traits.verticalSizeClass))")
         lines.append("orientation: \(orientationName(geometry.interfaceOrientation))")
         lines.append("idiom: \(UIDevice.current.userInterfaceIdiom.rawValue)")
-        // The descriptions list every value the system reports, including ones that
-        // a newer SDK adds and this code cannot name.
         lines.append("geometry: \(String(describing: geometry))")
         lines.append("traits: \(String(describing: traits))")
         for other in UIApplication.shared.connectedScenes {
@@ -555,8 +514,6 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
-    /// `systemSafeAreas` keeps the insets the system gives the window and lets the
-    /// page fill it. Otherwise the page gets exactly `width` × `height` and no insets.
     private func capture<Content: View>(_ content: Content, tab: VoiceTypeTab, name: String, width: CGFloat, height: CGFloat, scheme: ColorScheme, standalone: Bool = false, typeSize: DynamicTypeSize = .large, delay: Duration = .milliseconds(200), systemSafeAreas: Bool = false) async throws {
         let maxWidth = pageWidth(for: tab)
         let screen = ZStack {
@@ -577,7 +534,6 @@ final class HomeSnapshotTests: XCTestCase {
         window.frame = CGRect(x: 0, y: 0, width: width, height: height)
         let hosting = UIHostingController(rootView: screen)
         if systemSafeAreas {
-            // Above the app's own window, so that the page is what the screen shows.
             window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue + 1)
         } else {
             hosting.safeAreaRegions = []
@@ -611,9 +567,6 @@ final class HomeSnapshotTests: XCTestCase {
         add(attachment)
 
         if systemSafeAreas, let seconds = Self.onScreenSeconds {
-            // Leaves the page on the simulator's screen and says so with a file. A
-            // script on the Mac then takes a screenshot of the display and answers
-            // with a second file. The image above has no status bar; that one does.
             let folder = FileManager.default.temporaryDirectory
             let marker = folder.appendingPathComponent("voicetype-onscreen-\(name).marker")
             let answer = folder.appendingPathComponent("voicetype-onscreen-\(name).done")
@@ -630,7 +583,6 @@ final class HomeSnapshotTests: XCTestCase {
         }
     }
 
-    /// The widest each tab's page grows in the app.
     private func pageWidth(for tab: VoiceTypeTab) -> CGFloat {
         switch tab {
         case .home, .credit: PageWidth.wide
@@ -656,7 +608,6 @@ struct SnapshotAccountBackend: AccountBackend {
     }
 }
 
-/// The try-it step at a fixed phase, without the keyboard watching.
 private struct TryItPreview: View {
     let phase: TryItPhase
     var demoTime: Double?

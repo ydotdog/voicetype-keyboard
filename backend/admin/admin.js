@@ -11,7 +11,6 @@ async function api(path, body) {
   let result;
   try { result = await fetch(apiBase+path, {method:body===undefined?"GET":"POST", headers:body===undefined?{}:{"Content-Type":"application/json"}, body:body===undefined?undefined:JSON.stringify(body), credentials:"same-origin", cache:"no-store"}); }
   catch { throw new Error("无法连接服务器，请检查网络后重试。"); }
-  // A proxy error page is HTML, not JSON; keep the owner-facing message readable.
   const data = await result.json().catch(() => ({}));
   if(!result.ok) {
     if(result.status===401) showLogin();
@@ -39,7 +38,7 @@ function render(){
   invalidate(); modelHelp();
 }
 function modelHelp(){const m=state?.models.find(x=>x.id===$("model").value);if(!m)return;$("model-help").textContent=(m.pricing.basis==="audio_minutes"?"按音频时长计费；":"按供应商返回的用量计费；")+"价格与计费规则由服务端统一管理。App 设置里选择“Automatic”的用户使用这里的模型。";}
-function payload(){return {model:$("model").value,account_id:$("account").value.trim(),api_key:$("api-key").value.trim(),expected_revision:state.current.revision,restore_revision:restoreRevision,test_token:proof};}
+function payload(){return restoreRevision?{model:state.current.model,account_id:state.current.account_id,api_key:"",expected_revision:state.current.revision,restore_revision:restoreRevision,test_token:proof}:{model:$("model").value,account_id:$("account").value.trim(),api_key:$("api-key").value.trim(),expected_revision:state.current.revision,restore_revision:null,test_token:proof};}
 async function load(){state=await api("state");render();}
 async function test(restore=false){
   if(busy||!state)return;
@@ -55,5 +54,6 @@ $("logout").addEventListener("click",async()=>{try{await api("logout",{});showLo
 $("refresh").addEventListener("click",async()=>{try{await load();announce("状态已刷新。");}catch(e){announce(e.message);}});
 for(const id of ["model","account","api-key","history"])$(id).addEventListener("input",()=>{invalidate();modelHelp();});
 $("test").addEventListener("click",()=>test());$("restore").addEventListener("click",()=>test(true));
+$("save").addEventListener("click",async e=>{if(!restoreRevision)return;e.preventDefault();if(busy||!proof)return;setBusy(true);try{await api("config",payload());await load();announce("新配置已生效。");}catch(error){invalidate();announce(error.message);}finally{setBusy(false);}});
 $("config-form").addEventListener("submit",async e=>{e.preventDefault();if(busy||!proof)return;setBusy(true);try{await api("config",payload());await load();announce("新配置已生效。");}catch(error){invalidate();announce(error.message);}finally{setBusy(false);}});
 load().catch(e=>{if(!state)showLogin();announce(e.message.includes("sign in")?"":e.message);});

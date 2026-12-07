@@ -17,7 +17,6 @@ def test_catalog_lists_selectable_models_and_service_default(tmp_path, monkeypat
     assert list(models) == ["gpt-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1"]
     recommended = models["gpt-transcribe"]
     assert recommended["recommended"] and recommended["streaming"] and recommended["retires_on"] is None
-    # $0.0045 per minute with the default 71.43% markup, one credit per USD micro.
     assert recommended["credit_units_per_minute"] == 7_715
     assert recommended["formatted_per_minute"] == "7,715 credits/min"
     assert models["gpt-4o-mini-transcribe"]["credit_units_per_minute"] == 5_143
@@ -76,7 +75,6 @@ def test_retired_model_choice_falls_back_to_service_default(tmp_path, monkeypatc
         first = send("retired-choice")
         assert first.status_code == 200, first.text
         assert first.json()["model"] == "gpt-transcribe"
-        # The same request retried with the same choice replays the saved result.
         assert send("retired-choice").json() == first.json()
         unknown = client.post("/v1/transcriptions", headers=user["headers"],
             data={"audio_seconds": "1", "model": "gpt-unknown"},

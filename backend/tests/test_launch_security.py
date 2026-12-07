@@ -143,7 +143,6 @@ def test_real_duration_is_reserved_before_provider_even_if_client_reports_zero(t
 
 def test_valid_zero_provider_tokens_do_not_invent_usage_or_charge(tmp_path, monkeypatch):
     main = load_main(tmp_path, monkeypatch)
-    # Token usage accounting needs a token-priced model.
     monkeypatch.setattr(main, "OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
     async def provider(*args, **kwargs):
         return {"text": "No billable tokens", "usage": {"type": "tokens", "input_tokens": 0, "output_tokens": 0}}

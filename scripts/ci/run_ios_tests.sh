@@ -1,16 +1,4 @@
 #!/bin/bash
-# Builds the VoiceType scheme for an iOS simulator, runs both test bundles on it,
-# and gathers the logs, the snapshot images the tests write and screenshots of
-# the simulator's display. On an iPhone Duo it also opens the device and shows the
-# pages on the inner display.
-#
-# usage: run_ios_tests.sh build | test | collect | screenshot | onscreen | unfolded open | unfolded half-open
-#
-# Read from the environment:
-#   SIM_NAME  simulator device name, for example "iPhone 17"
-#   SIM_OS    iOS version of that simulator, for example "26.2"
-#   SRC       folder that holds VoiceType.xcodeproj (default: $GITHUB_WORKSPACE/src)
-#   OUT       folder for logs, results and images (default: $GITHUB_WORKSPACE/out)
 set -u -o pipefail
 
 : "${SIM_NAME:?}" "${SIM_OS:?}"
@@ -22,8 +10,6 @@ RESULT_BUNDLE="$WORK/result.xcresult"
 BUNDLE_ID="com.kyleqi.voicetype"
 mkdir -p "$OUT" "$WORK"
 
-# Prints the UDID of the simulator named SIM_NAME on iOS SIM_OS. Two runtimes can
-# each have a device with the same name, so the name alone does not identify one.
 find_simulator() {
   xcrun simctl list devices available | awk -v section="-- iOS $SIM_OS --" -v prefix="    $SIM_NAME (" '
     /^-- / { inside = ($0 == section) }
@@ -34,10 +20,6 @@ find_simulator() {
     }'
 }
 
-# Runs a command and stops it when it takes longer than a number of seconds.
-# macOS has no timeout(1), and simctl can wait for a simulator without end. The
-# time is read from the clock: on a busy machine each short sleep below can take
-# much longer than it asks for.
 guard() {
   local seconds=$1 start=$SECONDS pid
   shift
@@ -55,13 +37,8 @@ guard() {
   wait "$pid"
 }
 
-# How many built-in screens the simulator has, once known: 2 for an iPhone Duo,
-# whose outer and inner displays are separate screens, 1 for other iPhones.
 DISPLAYS=""
 
-# Counts the simulator's built-in screens into DISPLAYS. Listing them has taken
-# minutes while a test was starting, so each step counts them before it starts
-# anything, and the count is kept in a file for the steps after it.
 count_displays() {
   local udid=$1 count
   [ -n "$DISPLAYS" ] && return 0
@@ -77,15 +54,10 @@ count_displays() {
   fi
   echo "built-in screens: ${DISPLAYS:-not known}"
 }
-# The last screenshot saved of each screen of an iPhone Duo, and the screens that
-# showed the same image twice in a row.
 LAST_OUTER=""
 LAST_INNER=""
 UNCHANGING=""
 
-# Saves one screen of an iPhone Duo as <path>-<side>.png. The display the device
-# is not using stays black, so a screen that shows the same image twice in a row
-# is left out from then on.
 shoot_side() {
   local udid=$1 screen=$2 side=$3 path=$4 seconds=$5 file last
   file="$path-$side.png"
@@ -107,10 +79,6 @@ shoot_side() {
   fi
 }
 
-# Saves what the simulator's display shows as <path>.png. simctl has to be told
-# which screen of an iPhone Duo to save, so both are saved there, as
-# <path>-outer.png and <path>-inner.png. The third argument is the longest one
-# screenshot may take, in seconds.
 shoot() {
   local udid=$1 path=$2 seconds=${3:-60}
   count_displays "$udid"
@@ -179,9 +147,6 @@ run_tests() {
     > "$OUT/test.log" 2>&1
   local status=$?
 
-  # One line per XCTest case and per Swift Testing test or suite. The result is
-  # matched where each kind of line states it, since test names contain the
-  # words "passed" and "failed" too.
   grep -E "Test Case .* (passed|failed) \(|(passed|failed|skipped) after [0-9.]+ seconds" \
     "$OUT/test.log" > "$OUT/tests.txt"
   echo "test-without-building exit $status," \
@@ -197,9 +162,6 @@ run_tests() {
 }
 
 collect() {
-  # The snapshot tests write their images into the test host's temporary folder,
-  # which is inside the simulator's data folder on this machine. Next to them is
-  # the tests' report on the scene the system gave the app.
   mkdir -p "$OUT/snaps" "$OUT/keyboard-snaps"
   local root report
   for root in "$HOME/Library/Developer/CoreSimulator/Devices" "$HOME/Library/Developer/XCTestDevices"; do
@@ -230,9 +192,6 @@ collect() {
   return 0
 }
 
-# Launches the built app in the simulator and saves what the display shows. Without
-# an account that is the sign-in page, in the window the system gives the app. The
-# simulator stays booted for the step that follows.
 screenshot() {
   local udid app
   udid=$(cat "$OUT/simulator-udid.txt" 2>/dev/null)
@@ -241,8 +200,6 @@ screenshot() {
     echo "no built app to launch"
     return 0
   fi
-  # bootstatus has reported a failed data migration for a simulator that then
-  # ran the app, so what it returns does not end this step.
   guard 240 xcrun simctl bootstatus "$udid" -b
   count_displays "$udid"
   guard 300 xcrun simctl install "$udid" "$app"
@@ -251,30 +208,17 @@ screenshot() {
   shoot "$udid" "$OUT/launch"
 }
 
-# Runs the one test that lays the pages out in the simulator's own scene, first as
-# the simulator stands and then turned to landscape, and takes a screenshot of the
-# display while each page is up. The test says that a page is up by writing a file
-# into its temporary folder, then waits for the answer written here. Unlike the
-# images the tests render themselves, a screenshot shows the status bar and
-# everything else the system draws around the app. The screenshots and the pages
-# the test rendered go into $OUT/<folder>, the test's log into $OUT/<folder>.log.
 show_pages() {
   local udid=$1 folder=$2 containers pid status marker name seen=" " began
-  # The test host's temporary folder is in its data container on this machine.
   containers="$HOME/Library/Developer/CoreSimulator/Devices/$udid/data/Containers/Data/Application"
   mkdir -p "$OUT/$folder/rendered"
-  # Files an earlier run left there would be taken for this run's.
   find "$containers" -maxdepth 4 -type f \( -name 'voicetype-scene*' -o -name 'voicetype-onscreen-*' \) \
     -delete 2>/dev/null
   count_displays "$udid"
-  # Every run starts with screenshots of both screens of an iPhone Duo.
   LAST_OUTER=""
   LAST_INNER=""
   UNCHANGING=""
 
-  # xcodebuild hands a variable named TEST_RUNNER_<name> to the tests as <name>.
-  # The test waits this long for an answer at most: longer than one screenshot of
-  # each of two screens may take below.
   TEST_RUNNER_UI_ON_SCREEN_SECONDS=90 TEST_RUNNER_UI_TURN_SCENE=1 xcodebuild test-without-building \
     -project "$SRC/VoiceType.xcodeproj" -scheme VoiceType \
     -destination "platform=iOS Simulator,id=$udid" \
@@ -297,7 +241,6 @@ show_pages() {
       name=${name#voicetype-onscreen-}
       case "$seen" in *" $name "*) continue ;; esac
       seen="$seen$name "
-      # Lets the display catch up with the page before the screenshot.
       sleep 1
       shoot "$udid" "$OUT/$folder/$name" 30
       : > "${marker%.marker}.done"
@@ -307,8 +250,6 @@ show_pages() {
   wait "$pid"
   status=$?
 
-  # What this run rendered itself: the same pages without the system's drawing,
-  # and the tests' reports on the scene in both orientations.
   find "$containers" -maxdepth 4 -type f \( -name 'voicetype-scene*.png' -o -name 'voicetype-scene*.txt' \) \
     -exec cp -f {} "$OUT/$folder/rendered/" \; 2>/dev/null
   grep -E "Test Case .* (passed|failed) \(|\*\* TEST|: error: |UI_SCENE " "$OUT/$folder.log" |
@@ -333,28 +274,18 @@ onscreen() {
   show_pages "$udid" onscreen
 }
 
-# The program that turns the hinge of an iPhone Duo, built from duo_hinge.m.
 HINGE="$WORK/duo_hinge"
 
-# Saves what each of the two screens of an iPhone Duo shows, as <path>-outer.png
-# and <path>-inner.png, also when a screen shows what it showed before.
 shoot_both() {
   local udid=$1 path=$2
   guard 30 xcrun simctl io "$udid" screenshot --display=primary "$path-outer.png" || rm -f "$path-outer.png"
   guard 30 xcrun simctl io "$udid" screenshot --display=primary-1 "$path-inner.png" || rm -f "$path-inner.png"
 }
 
-# Prints the hinge angle the device reports, as "<degrees> valid" or "<degrees>
-# invalid", or why it reports none.
 hinge_angle() {
   guard 30 xcrun simctl spawn "$1" "$HINGE" angle 2>&1 | head -3 | tr '\n' ' '
 }
 
-# Opens an iPhone Duo to a pose and shows the pages there: "open" lays it flat,
-# and "half-open" holds it at 130 degrees, the angle of Simulator's Book preset.
-# The app is on the screen when the hinge turns, the way someone opens the phone
-# while using it, and both screens are saved before and after. A simulator with
-# one screen has no hinge, and the step ends there.
 unfolded() {
   local pose=${1:-} degrees udid app reading angle tries settled=0
   case "$pose" in
@@ -398,8 +329,6 @@ unfolded() {
     echo "the hinge could not be set to $degrees degrees"
     return 1
   fi
-  # The device reports the angle while the hinge moves. The pose has settled once
-  # two readings in a row are within half a degree of it.
   for tries in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
     sleep 1
     reading=$(hinge_angle "$udid")
@@ -419,7 +348,6 @@ unfolded() {
   else
     echo "the device did not report the hinge at $degrees degrees; the screenshots show where the app went"
   fi
-  # Lets the app move to the other screen and lay itself out there.
   sleep 5
   shoot_both "$udid" "$OUT/$pose/after"
   show_pages "$udid" "onscreen-$pose"

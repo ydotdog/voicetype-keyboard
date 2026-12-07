@@ -1,12 +1,5 @@
 import UIKit
 
-/// The keys shown while Full Access is off.
-///
-/// Dictation needs Full Access: without it iOS gives a keyboard neither the
-/// microphone nor the network. Until the user allows it, VoiceType is an
-/// ordinary typing keyboard (letters, numbers, punctuation, space, delete and
-/// return), so it is useful in either state, as App Review guideline 4.4.1
-/// asks of every keyboard.
 final class KeyboardTypingView: UIView {
     enum Page: Equatable { case letters, numbers, symbols }
 
@@ -14,14 +7,11 @@ final class KeyboardTypingView: UIView {
     static let fullAccessPrompt = "Allow Full Access to dictate"
     static let fullAccessPath = "Settings → Apps → VoiceType → Keyboards → Allow Full Access"
 
-    /// The controller owns the text field: each of these checks that a field
-    /// is still focused before touching it.
     var insertText: (String) -> Void = { _ in }
     var deleteBackward: () -> Void = {}
     var insertReturn: () -> Void = {}
     var keyFeedback: () -> Void = {}
 
-    /// The controller attaches the system's input-mode action to this key.
     let nextKeyboardButton = UIButton(type: .custom)
     let bannerButton = UIButton(type: .system)
 
@@ -47,10 +37,6 @@ final class KeyboardTypingView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    // MARK: - State
-
-    /// Capitalizes the start of a sentence, as the system keyboard does.
-    /// `contextBefore` is the text before the cursor.
     func updateAutomaticShift(contextBefore: String?, capitalizesSentences: Bool) {
         guard page == .letters else { return }
         setShifted(capitalizesSentences && Self.startsSentence(after: contextBefore))
@@ -64,8 +50,6 @@ final class KeyboardTypingView: UIView {
         return ".!?".contains(previous)
     }
 
-    /// Back to the first page and the short prompt, for the next time the
-    /// keys are shown.
     func reset() {
         stopDeleteRepeat()
         showsFullAccessPath = false
@@ -85,14 +69,15 @@ final class KeyboardTypingView: UIView {
         rebuildRows()
     }
 
-    // MARK: - Layout
-
     private func setup() {
         translatesAutoresizingMaskIntoConstraints = false
         accessibilityIdentifier = "keyboard.typing"
 
         bannerButton.translatesAutoresizingMaskIntoConstraints = false
         bannerButton.accessibilityIdentifier = "keyboard.fullAccessBanner"
+        let globeWidth = nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44)
+        globeWidth.priority = UILayoutPriority(999)
+        globeWidth.isActive = true
         bannerButton.accessibilityHint = Self.fullAccessPath
         bannerButton.titleLabel?.numberOfLines = 2
         bannerButton.titleLabel?.textAlignment = .center
@@ -160,8 +145,6 @@ final class KeyboardTypingView: UIView {
 
         rows.addArrangedSubview(characterRow(source[0]))
 
-        // The middle letter row is one key short and sits inset, as on the
-        // system keyboard.
         let middle = characterRow(source[1])
         if page == .letters {
             let container = UIView()
@@ -257,12 +240,8 @@ final class KeyboardTypingView: UIView {
         row.axis = .horizontal
         row.spacing = 6
         row.distribution = .fill
-        // A hidden arranged view gets a required zero width from the stack.
-        let globeWidth = nextKeyboardButton.widthAnchor.constraint(equalToConstant: 44)
-        globeWidth.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             pageKey.widthAnchor.constraint(equalToConstant: 46),
-            globeWidth,
             returnKey.widthAnchor.constraint(equalToConstant: 88)
         ])
         return row
@@ -288,8 +267,6 @@ final class KeyboardTypingView: UIView {
         key.accessibilityIdentifier = identifier
         key.accessibilityLabel = label
         key.accessibilityTraits = .keyboardKey
-        // A key is added to a row more than once over its life only in the
-        // case of the globe key; its targets are the same each time.
         key.removeTarget(self, action: #selector(keyDown(_:)), for: .allEvents)
         key.removeTarget(self, action: #selector(keyUp(_:)), for: .allEvents)
         key.addTarget(self, action: #selector(keyDown(_:)), for: [.touchDown, .touchDragEnter])
@@ -309,8 +286,6 @@ final class KeyboardTypingView: UIView {
         shiftButton.backgroundColor = isShifted ? palette.keySurface : palette.keyGray
         shiftButton.accessibilityValue = isShifted ? "On" : "Off"
     }
-
-    // MARK: - Keys
 
     @objc private func keyDown(_ key: UIButton) {
         key.alpha = 0.55

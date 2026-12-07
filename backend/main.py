@@ -6,6 +6,7 @@ import realtime
 
 import base64
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import ipaddress
@@ -25,7 +26,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Annotated, Any, AsyncIterator, Callable, Optional, TypeVar
 
 import httpx
@@ -40,7 +41,7 @@ try:
     import psycopg
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
-except ImportError:  # Local lightweight development can still use SQLite.
+except ImportError:
     psycopg = None
     dict_row = None
     ConnectionPool = None
@@ -75,9 +76,6 @@ APPLE_BUNDLE_ID = os.getenv("APPLE_BUNDLE_ID", APPLE_CLIENT_ID)
 APPLE_APP_APPLE_ID = os.getenv("APPLE_APP_APPLE_ID", "")
 APPLE_AUTH_DEV_BYPASS = os.getenv("APPLE_AUTH_DEV_BYPASS", "").lower() in {"1", "true", "yes"}
 
-# Sign in with Apple server-to-server credentials. Used to exchange the
-# authorization code for a refresh token at sign-in and to revoke that token
-# when the user deletes their account (App Store Guideline 5.1.1(v)).
 APPLE_TOKEN_URL = os.getenv("APPLE_TOKEN_URL", "https://appleid.apple.com/auth/token")
 APPLE_REVOKE_URL = os.getenv("APPLE_REVOKE_URL", "https://appleid.apple.com/auth/revoke")
 APPLE_SIGNIN_TEAM_ID = os.getenv("APPLE_SIGNIN_TEAM_ID", "")
@@ -93,26 +91,14 @@ ALLOW_DEV_CREDIT = os.getenv("ALLOW_DEV_CREDIT", "").lower() in {"1", "true", "y
 DEV_CREDIT_SHARED_SECRET = os.getenv("DEV_CREDIT_SHARED_SECRET", "")
 APPLE_STOREKIT_ENVIRONMENT = os.getenv("APPLE_STOREKIT_ENVIRONMENT", "PRODUCTION").upper()
 STOREKIT_ACCEPTED_ENVIRONMENTS = os.getenv("STOREKIT_ACCEPTED_ENVIRONMENTS", APPLE_STOREKIT_ENVIRONMENT)
-# Sandbox purchases cost the buyer nothing (TestFlight, sandbox Apple IDs), so
-# they add credit only for the accounts listed here: account (user) ids, comma
-# separated. Emails are not accepted. "*" credits every sandbox purchase; empty credits none.
 STOREKIT_SANDBOX_CREDIT_USERS = os.getenv("STOREKIT_SANDBOX_CREDIT_USERS", "")
-# "*" in STOREKIT_SANDBOX_CREDIT_USERS lets every sandbox purchase add credit,
-# for App Review. It ends by itself at this date (YYYY-MM-DD, UTC), so a
-# setting nobody remembered to turn back cannot give free credit for good.
 STOREKIT_SANDBOX_CREDIT_ALL_UNTIL = os.getenv("STOREKIT_SANDBOX_CREDIT_ALL_UNTIL", "")
-# App Store Server API key (App Store Connect > Users and Access > Integrations >
-# In-App Purchase). With it the server answers Apple's refund consumption
-# requests, so a refund covers only the credit that has not been used.
 APP_STORE_SERVER_ISSUER_ID = os.getenv("APP_STORE_SERVER_ISSUER_ID", "")
 APP_STORE_SERVER_KEY_ID = os.getenv("APP_STORE_SERVER_KEY_ID", "")
 APP_STORE_SERVER_PRIVATE_KEY = os.getenv("APP_STORE_SERVER_PRIVATE_KEY", "")
 APP_STORE_SERVER_PRIVATE_KEY_B64 = os.getenv("APP_STORE_SERVER_PRIVATE_KEY_B64", "")
 APP_STORE_SERVER_PRIVATE_KEY_PATH = os.getenv("APP_STORE_SERVER_PRIVATE_KEY_PATH", "")
-# Credit under a refund request stays unspendable until Apple decides.
 REFUND_HOLD_TTL_SECONDS = int(os.getenv("REFUND_HOLD_TTL_SECONDS", str(7 * 24 * 3600)))
-# Apple accepts refund requests for 90 days. For that long after an account is
-# deleted, the server can still tell Apple how much of each credit pack was used.
 DELETED_PURCHASE_RETENTION_DAYS = 90
 DEBIT_ATTEMPTS = 4
 APPLE_ROOT_CERTIFICATE_PATHS = os.getenv("APPLE_ROOT_CERTIFICATE_PATHS", "")
@@ -127,8 +113,6 @@ USD_MICROS = 1_000_000
 CREDIT_UNITS_PER_USD = 1_000_000
 DEV_CREDIT_MAX_USD_MICROS = int(os.getenv("DEV_CREDIT_MAX_USD_MICROS", str(20 * USD_MICROS)))
 
-# One-time welcome credit granted the first time a user signs in. Gives App
-# Review (and real first-run users) something to transcribe without a purchase.
 SIGNUP_GRANT_ENABLED = os.getenv("SIGNUP_GRANT_ENABLED", "true").lower() in {"1", "true", "yes"}
 SIGNUP_GRANT_USD_MICROS = int(os.getenv("SIGNUP_GRANT_USD_MICROS", "100000"))
 SIGNUP_GRANT_HMAC_SECRET = os.getenv("SIGNUP_GRANT_HMAC_SECRET", "")
@@ -150,28 +134,16 @@ MAX_AUDIO_SECONDS = 600
 AUDIO_DECODE_TIMEOUT_SECONDS = 20
 PROVIDER_REQUEST_TIMEOUT_SECONDS = 120
 _transcription_slots = BoundedSemaphore(max(1, min(4, int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "2")))))
-# A streamed transcription runs in its own task. A client that disconnects
-# cancels only the response, so a finished transcript is still saved and
-# charged once. The set holds each task until it ends.
 _transcription_stream_tasks: set[asyncio.Task] = set()
 TRANSCRIPTION_STREAM_KEEPALIVE_SECONDS = 15
-# Shutdown waits this long for streams whose clients left (Docker stops a
-# container after 10 seconds), then cancels them, which charges nothing.
 TRANSCRIPTION_STREAM_SHUTDOWN_GRACE_SECONDS = 5
-# Live transcription: the app streams audio over a WebSocket while recording
-# and sees text as it is spoken. People turn it on in the app; this switch and
-# the optional user list let the owner limit it. A session holds a socket for
-# the whole clip, so live sessions have their own limit, not the upload slots.
 REALTIME_TRANSCRIPTION_ENABLED = os.getenv("REALTIME_TRANSCRIPTION_ENABLED", "true").lower() in {"1", "true", "yes"}
 REALTIME_TRANSCRIPTION_MODEL = os.getenv("REALTIME_TRANSCRIPTION_MODEL", "gpt-live-transcribe").strip()
 MAX_CONCURRENT_REALTIME_SESSIONS = max(1, min(32, int(os.getenv("MAX_CONCURRENT_REALTIME_SESSIONS", "8"))))
 REALTIME_ALLOWED_USER_IDS = frozenset(
     user_id.strip() for user_id in os.getenv("REALTIME_ALLOWED_USER_IDS", "").split(",") if user_id.strip())
 REALTIME_RATE_LIMIT_PER_WINDOW = int(os.getenv("REALTIME_RATE_LIMIT_PER_WINDOW", "30"))
-# After the app ends a live clip, an upload of the same recording waits this
-# long for the live result instead of transcribing it a second time.
 REALTIME_COMMIT_GRACE_SECONDS = realtime.COMMIT_TIMEOUT_SECONDS + 5
-# The credit hold always covers the audio sent so far plus this much more.
 REALTIME_HOLD_AHEAD_SECONDS = 15
 REALTIME_FINGERPRINT_VERSION = 3
 
@@ -296,14 +268,10 @@ MODEL_NAMES = {
     "whisper-1": "Whisper",
     "gpt-4o-transcribe-diarize": "GPT-4o Transcribe Diarize",
 }
-# OpenAI shuts these down on this date. A model someone chose in the app falls
-# back to the service default from then on instead of failing every dictation.
 MODEL_RETIREMENTS = {
     model: date(2027, 2, 26)
     for model in ("whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe", "gpt-4o-transcribe-diarize")
 }
-# Models people can pick in the app, in display order. Token-priced models are
-# billed on reported usage; OpenAI's published per-minute estimate is shown.
 SELECTABLE_MODELS = {
     "gpt-transcribe": {"typical_per_minute_usd_micros": 4_500, "streaming": True},
     "gpt-4o-mini-transcribe": {"typical_per_minute_usd_micros": 3_000, "streaming": True},
@@ -311,8 +279,6 @@ SELECTABLE_MODELS = {
     "whisper-1": {"typical_per_minute_usd_micros": 6_000, "streaming": False},
 }
 RECOMMENDED_MODEL = "gpt-transcribe"
-# Live transcription is billed per minute of audio sent to the provider. These
-# stay out of MODEL_PRICING so uploads cannot select a live-only model.
 REALTIME_PRICING = {"gpt-live-transcribe": 17_000, "gpt-transcribe": 4_500}
 REALTIME_MODEL_NAMES = {"gpt-live-transcribe": "GPT Live Transcribe", "gpt-transcribe": "GPT Transcribe"}
 if set(REALTIME_PRICING) != set(realtime.REALTIME_MODELS):
@@ -344,7 +310,8 @@ async def off_event_loop(work: Callable[[], Result]) -> Result:
     which commits or fails on its thread either way, so its cleanup knows what
     was written.
     """
-    future = asyncio.get_running_loop().run_in_executor(_db_executor, work)
+    ctx = contextvars.copy_context()
+    future = asyncio.get_running_loop().run_in_executor(_db_executor, ctx.run, work)
     try:
         return await asyncio.shield(future)
     except asyncio.CancelledError:
@@ -361,10 +328,31 @@ def on_event_loop(work: Callable[[], None]) -> None:
         running = asyncio.get_running_loop()
     except RuntimeError:
         running = None
-    if loop is None or running is loop:
+    if loop is None or running is loop or not loop.is_running():
         work()
     else:
         loop.call_soon_threadsafe(work)
+
+
+def call_on_event_loop(work: Callable[[], Result]) -> Result:
+    """Runs work on the event loop and waits for its result, from any thread."""
+    loop = _event_loop
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if loop is None or running is loop or not loop.is_running():
+        return work()
+    done: Future[Result] = Future()
+
+    def run() -> None:
+        try:
+            done.set_result(work())
+        except BaseException as exc:
+            done.set_exception(exc)
+
+    loop.call_soon_threadsafe(run)
+    return done.result(timeout=5)
 
 
 @asynccontextmanager
@@ -389,8 +377,6 @@ def new_provider_http() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(120.0), follow_redirects=False, trust_env=False)
 
 
-# One connection pool to the provider for the whole process: building a client
-# per request costs an SSL context on the event loop and a new TLS handshake.
 _provider_http: Optional[httpx.AsyncClient] = None
 
 
@@ -399,7 +385,6 @@ async def provider_http() -> AsyncIterator[httpx.AsyncClient]:
     if _provider_http is not None:
         yield _provider_http
         return
-    # Outside the running service, as in a one-off call, a client of its own.
     async with new_provider_http() as client:
         yield client
 
@@ -442,8 +427,6 @@ class RequestBodyLimitMiddleware:
                 received += len(message.get("body", b""))
                 if received > limit:
                     exceeded = True
-                    # Starlette closes all partially spooled files on this
-                    # exception. A generic exception would bypass that cleanup.
                     raise MultiPartException(detail)
             return message
 
@@ -455,8 +438,6 @@ class RequestBodyLimitMiddleware:
 
         async def limited_send(message: Any) -> None:
             if exceeded:
-                # Request.form() converts multipart errors to HTTP 400. Preserve
-                # the parser's cleanup while returning the correct upload status.
                 await too_large_response()
             else:
                 await send(message)
@@ -476,8 +457,6 @@ apple_jwks = PyJWKClient(APPLE_JWKS_URL)
 pg_pool: Optional[Any] = None
 
 
-# The published policy and support pages live on the public website. These
-# pages are a short pointer to them, so there is one text to keep current.
 PUBLIC_PRIVACY_URL = os.getenv("PUBLIC_PRIVACY_URL", "https://apeonwheels.com/voicetype/privacy/")
 PUBLIC_SUPPORT_URL = os.getenv("PUBLIC_SUPPORT_URL", "https://apeonwheels.com/voicetype/support/")
 
@@ -562,9 +541,6 @@ async def rate_limit_middleware(request: Request, call_next: Any) -> Any:
             },
         )
     if request.url.path.startswith("/v1/"):
-        # Every answer here is one account's. Nothing between the service and
-        # the app, nor the app's own cache, may keep it for the next request,
-        # which can be another account's on the same device.
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -650,9 +626,7 @@ class RealtimeTranscriptionModel(BaseModel):
     id: str
     name: str
     recommended: bool
-    # True for models that only transcribe live audio, not uploaded recordings.
     live_only: bool
-    # "while_speaking" or "after_pauses".
     text_timing: str
     retires_on: Optional[str]
     pricing_basis: str
@@ -670,7 +644,6 @@ class TranscriptionModelsResponse(BaseModel):
     default_model: str
     default_model_name: str
     models: list[TranscriptionModel]
-    # Absent from older servers; apps then offer only uploads.
     realtime: Optional[RealtimeTranscriptionCatalog] = None
 
 
@@ -744,7 +717,6 @@ def rate_limit_for_path(path: str) -> Optional[int]:
     if path == "/v1/transcriptions":
         return TRANSCRIPTION_RATE_LIMIT_PER_WINDOW
     if path == "/v1/billing/storekit/notifications":
-        # Apple sends every customer's notifications from a few addresses.
         return STOREKIT_NOTIFICATION_RATE_LIMIT_PER_WINDOW
     if path.startswith("/v1/billing/"):
         return BILLING_RATE_LIMIT_PER_WINDOW
@@ -752,8 +724,6 @@ def rate_limit_for_path(path: str) -> Optional[int]:
 
 
 def rate_limit_identity(request: Request) -> str:
-    # Sign-in is always limited by IP. Unverified or freshly rotated bearer
-    # strings must not create a new bucket for each request.
     authorization = request.headers.get("authorization", "")
     if request.url.path != "/v1/auth/apple" and authorization.startswith("Bearer ") and JWT_SECRET:
         try:
@@ -864,12 +834,9 @@ def safe_column_definition(definition: str) -> str:
 
 
 def ensure_schema_migrations(conn: Any) -> None:
-    # Keeps existing local/dev databases usable as the ledger schema evolves.
     add_column_if_missing(conn, "users", "updated_at", "TEXT")
     execute(conn, "UPDATE users SET updated_at = created_at WHERE updated_at IS NULL")
     add_column_if_missing(conn, "users", "apple_refresh_token", "TEXT")
-    # Sessions signed out before their expiry. A device that could not remove
-    # its copy of the token, or was reinstalled, cannot bring one back.
     add_column_if_missing(conn, "users", "unnamed_sessions_ended_at", "BIGINT")
     conn.execute(
         """
@@ -883,11 +850,7 @@ def ensure_schema_migrations(conn: Any) -> None:
 
     add_column_if_missing(conn, "credit_ledger", "source_id", "TEXT")
     add_column_if_missing(conn, "credit_reservations", "used_usd_micros", "BIGINT NOT NULL DEFAULT 0")
-    # The recording a live hold is for, so a restart can settle it against
-    # what the same recording was already charged.
     add_column_if_missing(conn, "credit_reservations", "request_key", "TEXT")
-    # Every charge for one recording, whichever way it reached the service: a
-    # live session, its upload, a retry. A recording is paid for once.
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS recording_charges (
@@ -900,8 +863,6 @@ def ensure_schema_migrations(conn: Any) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS recording_charges_by_key ON recording_charges (user_id, request_key)")
-    # What Apple is told about a deleted account's recent credit packs if a
-    # refund is requested after the deletion. It names no account.
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS storekit_deleted_purchases (
@@ -979,8 +940,6 @@ def ensure_schema_migrations(conn: Any) -> None:
         )
         """
     )
-    # Backfill before deletion can remove the old ledger. Only the keyed hash
-    # and grant time survive deletion; this table has no account foreign key.
     if SIGNUP_GRANT_HMAC_SECRET or APPLE_AUTH_DEV_BYPASS:
         rows = execute(conn, "SELECT u.apple_sub, MIN(l.created_at) AS granted_at "
                        "FROM users u JOIN credit_ledger l ON l.user_id = u.id "
@@ -1009,13 +968,14 @@ def db() -> Any:
 
     conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -1168,7 +1128,6 @@ def on_startup() -> None:
         unsafe = [name for name, on in (("ALLOW_DEV_CREDIT", ALLOW_DEV_CREDIT), ("APPLE_AUTH_DEV_BYPASS", APPLE_AUTH_DEV_BYPASS),
                                         ("ALLOW_UNVERIFIED_STOREKIT_JWS", ALLOW_UNVERIFIED_STOREKIT_JWS)) if on]
         if unsafe:
-            # Each of these hands out credit or accounts without Apple. Never on the real database.
             raise RuntimeError(f"Refusing to start: {', '.join(unsafe)} must be off when DATABASE_URL is Postgres.")
     init_db()
     with db() as conn:
@@ -1230,13 +1189,12 @@ def create_token(user: dict[str, Any]) -> str:
         "sub": user["id"],
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(days=JWT_TTL_DAYS)).timestamp()),
-        # Names this session, so signing out can end it here as well as on the device.
         "jti": str(uuid.uuid4()),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
 
-def current_user(authorization: Annotated[Optional[str], Header()] = None) -> dict[str, Any]:
+def authenticate_user(authorization: Optional[str], *, allow_ended: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     require_jwt_secret()
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token.")
@@ -1253,16 +1211,18 @@ def current_user(authorization: Annotated[Optional[str], Header()] = None) -> di
         ended = session_ended(conn, payload, row_to_dict(row)) if row else False
     if not row:
         raise HTTPException(status_code=401, detail="User no longer exists.")
-    if ended:
+    if ended and not allow_ended:
         raise HTTPException(status_code=401, detail="This session was signed out.")
-    return row_to_dict(row)
+    return row_to_dict(row), payload
+
+
+def current_user(authorization: Annotated[Optional[str], Header()] = None) -> dict[str, Any]:
+    return authenticate_user(authorization)[0]
 
 
 def session_ended(conn: Any, payload: dict[str, Any], user: dict[str, Any]) -> bool:
     jti = payload.get("jti")
     if not jti:
-        # Issued before sessions were named: ended together, at the user's
-        # last sign-out from one of them.
         cutoff = user.get("unnamed_sessions_ended_at")
         return bool(cutoff) and int(payload["iat"]) <= int(cutoff)
     return execute(conn, "SELECT 1 FROM ended_sessions WHERE jti = ?", (jti,)).fetchone() is not None
@@ -1444,7 +1404,6 @@ def apple_signin_configured() -> bool:
 
 
 def generate_apple_client_secret() -> str:
-    # ES256 JWT used as the client_secret for Apple's token and revoke endpoints.
     now = datetime.now(timezone.utc)
     claims = {
         "iss": APPLE_SIGNIN_TEAM_ID,
@@ -1462,9 +1421,6 @@ def generate_apple_client_secret() -> str:
 
 
 def exchange_apple_authorization_code(authorization_code: str, *, expected_sub: str) -> Optional[str]:
-    # Trades the one-time auth code from Sign in with Apple for a refresh token
-    # so the account can later be revoked on deletion. A configured production
-    # server must retain a revocable session before accepting the sign-in.
     if not authorization_code or not apple_signin_configured():
         return None
     try:
@@ -1502,7 +1458,6 @@ def exchange_apple_authorization_code(authorization_code: str, *, expected_sub: 
 
 
 def revoke_apple_token(refresh_token: str) -> bool:
-    # Revokes the user's Apple token grant on account deletion. Best-effort.
     if not refresh_token or not apple_signin_configured():
         return False
     try:
@@ -1530,12 +1485,6 @@ def revoke_apple_token(refresh_token: str) -> bool:
 
 
 def grant_signup_credit_if_needed(user_id: str) -> None:
-    # One-time welcome credit, idempotent via a retained keyed identity claim.
-    # The marker and ledger grant are committed in the same transaction. Applied on
-    # every sign-in that finds it missing so a grant that failed (or a crash
-    # right after account creation) self-heals on the next sign-in. Runs in its
-    # own transaction: on Postgres a failed statement aborts the enclosing
-    # transaction, so this must never share one with the sign-in flow.
     if not SIGNUP_GRANT_ENABLED or SIGNUP_GRANT_USD_MICROS <= 0:
         return
     source_id = f"signup:{user_id}"
@@ -1560,15 +1509,13 @@ def grant_signup_credit_if_needed(user_id: str) -> None:
                 description="Welcome credit",
                 source_id=source_id,
             )
-    except Exception as exc:  # noqa: BLE001 - signup credit must never block sign-in
+    except Exception as exc:
         if is_unique_violation(exc):
             return
         logger.exception("signup_grant_failed", extra={"user_id": user_id})
 
 
 def signup_grant_identity_hash(apple_sub: str) -> str:
-    # A dedicated stable key prevents JWT rotation from resetting eligibility.
-    # Only explicit local fake-auth mode may use the development JWT key.
     key = SIGNUP_GRANT_HMAC_SECRET or (JWT_SECRET if APPLE_AUTH_DEV_BYPASS else "")
     if not key:
         raise RuntimeError("A stable SIGNUP_GRANT_HMAC_SECRET is required for welcome credit.")
@@ -1611,9 +1558,6 @@ def upsert_apple_user(
         try:
             with db() as conn:
                 row = execute(conn, "SELECT * FROM users WHERE apple_sub = ?", (apple_sub,)).fetchone()
-                # Check in the same transaction as the upsert: a missing code
-                # must not create a new account without a token we can revoke.
-                # An existing account may reuse its previously exchanged grant.
                 if require_revocable_session and not (
                     refresh_token or row_to_dict(row).get("apple_refresh_token")
                 ):
@@ -1641,8 +1585,6 @@ def upsert_apple_user(
                 )
                 return row_to_dict(execute(conn, "SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
         except Exception as exc:
-            # A concurrent first sign-in can win the INSERT race on apple_sub;
-            # retry once so the UPDATE path picks up the existing row.
             if attempt == 0 and is_unique_violation(exc):
                 continue
             raise
@@ -1686,8 +1628,6 @@ def storekit_environment() -> Any:
 
 
 def storekit_environment_from_name(name: Optional[str]) -> Any:
-    # Map the environment string embedded in a StoreKit transaction
-    # ("Sandbox", "Production", ...) to the App Store library's Environment.
     if Environment is None or not name:
         return None
     mapping = {
@@ -1734,18 +1674,11 @@ def ensure_storekit_environment_allowed(environment: Any) -> None:
 
 
 def candidate_storekit_environments(preferred: Any) -> list[Any]:
-    # A SignedDataVerifier rejects any transaction whose environment differs
-    # from the one it was built for, so a single fixed environment breaks either
-    # TestFlight (Sandbox) or the App Store (Production). Try the transaction's
-    # own environment first, then the configured default, then both real
-    # environments, so a purchase verifies no matter where it came from.
     if Environment is None:
         return []
     ordered = [preferred, storekit_environment(), Environment.SANDBOX, Environment.PRODUCTION]
     result: list[Any] = []
     for environment in ordered:
-        # Apple's library intentionally skips signature verification for local
-        # test environments. They must never be candidates in strict mode.
         if environment in (Environment.PRODUCTION, Environment.SANDBOX) and environment not in result:
             result.append(environment)
     return result
@@ -1765,8 +1698,6 @@ def verify_storekit_payload(jws: str) -> dict[str, Any]:
         if not certs:
             raise HTTPException(status_code=500, detail="APPLE_ROOT_CERTIFICATE_PATHS or APPLE_ROOT_CERTIFICATE_PEMS_B64 is required.")
 
-        # Read the environment from the unverified payload only to pick which
-        # verifier to try first; the signature itself is still fully verified.
         try:
             preferred_env = storekit_environment_from_name(
                 decode_unverified_storekit_payload(jws).get("environment")
@@ -1776,12 +1707,15 @@ def verify_storekit_payload(jws: str) -> dict[str, Any]:
         app_apple_id = int(APPLE_APP_APPLE_ID) if APPLE_APP_APPLE_ID else None
 
         last_error: Optional[Exception] = None
+        retryable_error: Optional[Exception] = None
         for environment in candidate_storekit_environments(preferred_env):
             try:
                 verifier = SignedDataVerifier(certs, True, environment, APPLE_BUNDLE_ID, app_apple_id)
                 decoded = verifier.verify_and_decode_signed_transaction(jws)
             except Exception as exc:
                 last_error = exc
+                if getattr(exc, "status", None) is VerificationStatus.RETRYABLE_VERIFICATION_FAILURE:
+                    retryable_error = exc
                 continue
             environment_name = decoded.rawEnvironment or getattr(decoded.environment, "value", None)
             ensure_storekit_environment_allowed(environment_name)
@@ -1800,11 +1734,10 @@ def verify_storekit_payload(jws: str) -> dict[str, Any]:
             }
         logger.warning(
             "storekit_signature_rejected",
-            extra={"error": last_error.__class__.__name__ if last_error else None},
+            extra={"error": (retryable_error or last_error).__class__.__name__ if (retryable_error or last_error) else None},
         )
-        if getattr(last_error, "status", None) is VerificationStatus.RETRYABLE_VERIFICATION_FAILURE:
-            # Apple's certificate check could not be reached. The purchase is not wrong.
-            raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable.") from last_error
+        if retryable_error is not None:
+            raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable.") from retryable_error
         raise HTTPException(status_code=401, detail="Invalid StoreKit transaction signature.") from last_error
 
     payload = decode_unverified_storekit_payload(jws)
@@ -1838,7 +1771,6 @@ def sandbox_purchase_adds_credit(user: dict[str, Any]) -> bool:
     allowed = {item.strip().lower() for item in STOREKIT_SANDBOX_CREDIT_USERS.split(",") if item.strip()}
     if sandbox_credit_for_everyone_until():
         return True
-    # By account ID only: a stored email can come from the client, not from Apple.
     return str(user.get("id") or "").lower() in allowed
 
 
@@ -1884,9 +1816,7 @@ def send_refund_consumption(transaction_id: str, environment: Any, answer: dict[
         storekit_environment_from_name(environment) or storekit_environment(),
     )
     client.send_consumption_information(transaction_id, ConsumptionRequest(
-        # The privacy policy tells customers this is shared when they ask Apple for a refund.
         customerConsented=True,
-        # Every account starts with free welcome credit to try the service.
         sampleContentProvided=True,
         deliveryStatus=DeliveryStatus.DELIVERED,
         consumptionPercentage=answer["consumption_percentage"],
@@ -1896,8 +1826,6 @@ def send_refund_consumption(transaction_id: str, environment: Any, answer: dict[
 
 
 def verify_storekit_notification(jws: str) -> dict[str, Any]:
-    # The public webhook has no development/unsigned path, even when a local
-    # app fixture is configured to accept simulated purchase transactions.
     if STOREKIT_VERIFICATION_MODE != "strict" or ALLOW_UNVERIFIED_STOREKIT_JWS:
         raise HTTPException(status_code=503, detail="StoreKit notifications require strict verification.")
     if SignedDataVerifier is None or Environment is None:
@@ -1906,11 +1834,14 @@ def verify_storekit_notification(jws: str) -> dict[str, Any]:
     if not certs:
         raise HTTPException(status_code=503, detail="StoreKit notification verification is unavailable.")
     app_apple_id = int(APPLE_APP_APPLE_ID) if APPLE_APP_APPLE_ID else None
+    retryable_error: Optional[Exception] = None
     for environment in candidate_storekit_environments(None):
         try:
             verifier = SignedDataVerifier(certs, True, environment, APPLE_BUNDLE_ID, app_apple_id)
             decoded = verifier.verify_and_decode_notification(jws)
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "status", None) is VerificationStatus.RETRYABLE_VERIFICATION_FAILURE:
+                retryable_error = exc
             continue
         ensure_storekit_environment_allowed(environment.value)
         if decoded.version != "2.0" or not decoded.notificationUUID:
@@ -1926,6 +1857,8 @@ def verify_storekit_notification(jws: str) -> dict[str, Any]:
             "signed_transaction": data.signedTransactionInfo if data else None,
             "environment": environment.value,
         }
+    if retryable_error is not None:
+        raise HTTPException(status_code=503, detail="StoreKit notification verification is temporarily unavailable.") from retryable_error
     raise HTTPException(status_code=401, detail="Invalid StoreKit notification signature.")
 
 
@@ -1939,7 +1872,6 @@ def model_retired(model: str, today: Optional[date] = None) -> bool:
 
 
 def service_default_model() -> str:
-    # Requests that use the owner's setting keep working after it is shut down upstream.
     configured = request_provider().model.strip()
     return RECOMMENDED_MODEL if model_retired(configured) else configured
 
@@ -2010,16 +1942,12 @@ def estimate_preflight_cost(model: str, audio_seconds: float) -> int:
         audio_seconds=max(audio_seconds, 1.0),
         transcript="estimated transcript budget",
         input_tokens=None,
-        # Fast or dense speech reaches about 10 output tokens a second. The hold
-        # has to cover the final cost, because a charge never exceeds the balance.
         output_tokens=max(64, math.ceil(audio_seconds * 10)),
     )
     return max(cost, 1)
 
 
 def estimate_reservation_cost(model: str, audio_seconds: float) -> int:
-    # Duration is decoded from the actual media before reaching this function;
-    # codec bitrate and client metadata are not reliable measures of duration.
     estimated = estimate_preflight_cost(model, audio_seconds)
     return max(estimated, MIN_TRANSCRIPTION_RESERVATION_USD_MICROS)
 
@@ -2048,8 +1976,6 @@ async def measure_audio_duration(audio: bytes) -> float:
     decoder = shutil.which("ffmpeg")
     if not decoder:
         raise HTTPException(status_code=503, detail="Audio validation is temporarily unavailable.")
-    # The only input path is our private temporary file. Playlist/remote
-    # demuxers are excluded; audio is deleted on success, error or cancellation.
     with tempfile.NamedTemporaryFile(prefix="voicetype-audio-", suffix=".audio") as source:
         source.write(audio)
         source.flush()
@@ -2078,7 +2004,7 @@ async def measure_audio_duration(audio: bytes) -> float:
             raise
         if process.returncode != 0 or not output:
             raise HTTPException(status_code=400, detail="Audio file is invalid or contains no readable audio.")
-        seconds = len(output) / 32000  # 16 kHz, mono, signed 16-bit PCM.
+        seconds = len(output) / 32000
         if seconds > MAX_AUDIO_SECONDS + 0.05:
             raise HTTPException(status_code=400, detail=f"A recording must be at most {MAX_AUDIO_SECONDS // 60} minutes.")
         return seconds
@@ -2104,8 +2030,6 @@ async def transcribe_audio(audio: bytes, filename: str, content_type: Optional[s
     async with provider_http() as client:
         response = await client.post(f"{provider.base_url}/v1/audio/transcriptions", headers=headers, data=data, files=files)
     if response.status_code >= 400:
-        # Log the provider response server-side only; its body can include
-        # account-specific details that must not reach the client.
         logger.error(
             "transcription_provider_error",
             extra={"status_code": response.status_code},
@@ -2115,7 +2039,6 @@ async def transcribe_audio(audio: bytes, filename: str, content_type: Optional[s
         payload = response.json()
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="Transcription provider returned invalid data.") from exc
-    # An empty transcript is still a processed, billed clip; the caller charges it.
     if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
         raise HTTPException(status_code=502, detail="Transcription provider returned no usable text.")
     return payload
@@ -2133,18 +2056,14 @@ class ProviderEventStream:
         if not chunk:
             return []
         if self.after_cr and chunk.startswith(b"\n"):
-            chunk = chunk[1:]  # The LF of a CRLF split between chunks.
+            chunk = chunk[1:]
         self.after_cr = chunk.endswith(b"\r")
-        # Lines end only at CR, LF or CRLF. str.splitlines, and so httpx's
-        # aiter_lines, also splits at characters such as U+2028 that JSON
-        # strings may contain unescaped.
         lines = (self.buffer + chunk).splitlines(keepends=True)
         self.buffer = lines.pop() if lines and not lines[-1].endswith((b"\r", b"\n")) else b""
         events = []
         for raw in lines:
             line = raw.rstrip(b"\r\n").decode("utf-8")
             if line:
-                # A comment line starts with ":", so it has no field name.
                 field, _, value = line.partition(":")
                 value = value[1:] if value.startswith(" ") else value
                 if field == "data":
@@ -2181,7 +2100,6 @@ async def stream_transcribe_audio(audio: bytes, filename: str, content_type: Opt
                 raise HTTPException(status_code=502, detail="Transcription provider request failed.")
             try:
                 if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
-                    # A model that cannot stream answers with its usual JSON body.
                     payload = json.loads(await response.aread())
                 else:
                     reader = ProviderEventStream()
@@ -2204,9 +2122,7 @@ async def stream_transcribe_audio(audio: bytes, filename: str, content_type: Opt
             except ValueError as exc:
                 raise HTTPException(status_code=502, detail="Transcription provider returned invalid data.") from exc
     if payload is None:
-        # The stream ended without its final event.
         raise HTTPException(status_code=502, detail="Transcription service is temporarily unavailable. Try again.")
-    # An empty transcript is still a processed, billed clip; the caller charges it.
     if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
         raise HTTPException(status_code=502, detail="Transcription provider returned no usable text.")
     return payload
@@ -2223,8 +2139,6 @@ class NoSpeechDetected(HTTPException):
 
 @app.exception_handler(NoSpeechDetected)
 async def no_speech_response(request: Request, exc: NoSpeechDetected) -> JSONResponse:
-    # The app reads `code` and discards the clip instead of saving a retry.
-    # The provider processed the audio, so the clip was charged like any other.
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code})
 
 
@@ -2254,7 +2168,6 @@ def transcription_payload(transcription: dict[str, Any], balance: int) -> dict[s
 
 
 def sse_event(event: str, payload: dict[str, Any]) -> bytes:
-    # json.dumps escapes CR and LF, so the data always fits on one line.
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
 
 
@@ -2274,10 +2187,10 @@ async def stream_transcription_worker(slots: Any, events: asyncio.Queue, *args: 
     try:
         terminal = ("done", await perform_transcription(*args, on_delta=lambda delta: events.put_nowait(("delta", delta))))
     except Exception as exc:
+        if not isinstance(exc, HTTPException):
+            logger.error("transcription_stream_failed", exc_info=exc)
         terminal = ("error", exc)
     finally:
-        # perform_transcription has charged, or released its hold and request
-        # claim, before the client sees the last event.
         slots.release()
         events.put_nowait(terminal)
 
@@ -2295,7 +2208,6 @@ async def transcription_event_stream(first: tuple[str, Any], events: asyncio.Que
                     continue
             (kind, value), item = item, None
             if kind == "delta":
-                # Deltas that queued up meanwhile go out as one event.
                 while item is None and not events.empty():
                     queued = events.get_nowait()
                     if queued[0] == "delta":
@@ -2308,14 +2220,10 @@ async def transcription_event_stream(first: tuple[str, Any], events: asyncio.Que
             if kind == "done":
                 yield sse_event("done", value)
             else:
-                if not isinstance(value, HTTPException):
-                    logger.error("transcription_stream_failed", exc_info=value)
                 yield sse_event("error", stream_error_payload(value))
             return
     finally:
         if not finished:
-            # The worker still finishes and charges; a retry with the same
-            # Idempotency-Key returns the saved result.
             logger.info("transcription_stream_client_disconnected", extra={"user_id": user_id})
 
 
@@ -2326,8 +2234,6 @@ async def finish_transcription_streams() -> None:
         return
     _, unfinished = await asyncio.wait(pending, timeout=TRANSCRIPTION_STREAM_SHUTDOWN_GRACE_SECONDS)
     for task in unfinished:
-        # Cancelling releases the hold and the request claim before the
-        # database pool closes; the client's retry transcribes again.
         task.cancel()
     if unfinished:
         await asyncio.wait(unfinished)
@@ -2382,7 +2288,6 @@ def readiness() -> JSONResponse:
         "apple_auth_dev_bypass_disabled": not APPLE_AUTH_DEV_BYPASS,
         "storekit_real_environments_only": bool(accepted_storekit_environment_keys())
         and accepted_storekit_environment_keys() <= {"SANDBOX", "PRODUCTION"},
-        # Shown, not failed: it is meant to be on during App Review.
         "sandbox_credit_for_everyone_until": (lambda until: until.isoformat() if until else None)(
             sandbox_credit_for_everyone_until()),
     }
@@ -2430,20 +2335,23 @@ def me(user: Annotated[dict[str, Any], Depends(current_user)]) -> dict[str, Any]
     return {"user": AuthUser(id=user["id"], email=user.get("email")), "balance": balance_payload(balance)}
 
 
-def usage_not_in_ledger(conn: Any, user_id: str) -> int:
-    """Credit already in use that the ledger does not show yet: audio a live
-    session has sent, and transcriptions the provider is working on. The same
-    is counted as used when Apple asks about an account that still exists."""
-    live = {
+def live_session_usage_for_user(user_id: str) -> dict[str, int]:
+    """Current live-session usage for one account. Must run on the event loop."""
+    return {
         session["reservation_id"]: realtime_cost(session["model"], max(
             session["relay"].forwarded_seconds, session["relay"].text.usage_seconds), minimum=False)
         for session in list(_realtime_sessions.values()) if session["user_id"] == user_id
     }
+
+
+def usage_not_in_ledger(conn: Any, user_id: str, live_usage: Optional[dict[str, int]] = None) -> int:
+    """Credit already in use that the ledger does not show yet: audio a live
+    session has sent, and transcriptions the provider is working on. The same
+    is counted as used when Apple asks about an account that still exists."""
+    live = live_usage if live_usage is not None else call_on_event_loop(lambda: live_session_usage_for_user(user_id))
     used = 0
-    # Only holds still open: a session whose hold is gone has been settled,
-    # and its charge is in the ledger already.
     for row in execute(conn, "SELECT id, kind, amount_usd_micros, used_usd_micros FROM credit_reservations "
-                       "WHERE user_id = ?", (user_id,)).fetchall():
+                       "WHERE user_id = ? AND created_at >= ?", (user_id, reservation_cutoff_iso())).fetchall():
         hold = row_to_dict(row)
         if hold["kind"] == "realtime":
             used += max(int(hold["used_usd_micros"] or 0), live.get(hold["id"], 0))
@@ -2452,16 +2360,29 @@ def usage_not_in_ledger(conn: Any, user_id: str) -> int:
     return used
 
 
-def remember_deleted_purchases(conn: Any, user_id: str) -> None:
+def remember_deleted_purchases(conn: Any, user_id: str, *, live_usage: Optional[dict[str, int]] = None) -> None:
     """Keeps, without the account, how much of each recent credit pack was unused.
 
     Without this a customer could spend a pack, delete the account and ask
     Apple for a refund that Apple would decide without knowing the pack was used.
-    The remaining balance is counted once, against the newest packs first.
+    Credit already frozen for pending refund requests stays with those packs;
+    the rest of the remaining balance is counted once, against the newest packs first.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=DELETED_PURCHASE_RETENTION_DAYS)).isoformat()
     execute(conn, "DELETE FROM storekit_deleted_purchases WHERE created_at < ?", (cutoff,))
-    remaining = max(0, ledger_balance_for_user(conn, user_id) - usage_not_in_ledger(conn, user_id))
+    unspent = max(0, ledger_balance_for_user(conn, user_id) - usage_not_in_ledger(conn, user_id, live_usage=live_usage))
+    hold_cutoff = (datetime.now(timezone.utc) - timedelta(seconds=REFUND_HOLD_TTL_SECONDS)).isoformat()
+    holds = {
+        row_to_dict(r)["transaction_id"]: int(row_to_dict(r)["amount_usd_micros"])
+        for r in execute(
+            conn,
+            "SELECT transaction_id, amount_usd_micros FROM storekit_refund_holds "
+            "WHERE user_id = ? AND created_at >= ?",
+            (user_id, hold_cutoff),
+        ).fetchall()
+    }
+    free_remaining = max(0, unspent - sum(holds.values()))
+    held_remaining = unspent - free_remaining
     rows = execute(conn,
         "SELECT t.transaction_id, l.amount_usd_micros FROM storekit_transactions t "
         "JOIN credit_ledger l ON l.user_id = t.user_id AND l.source_id = ? || t.transaction_id "
@@ -2470,55 +2391,76 @@ def remember_deleted_purchases(conn: Any, user_id: str) -> None:
         "ORDER BY t.created_at DESC", ("storekit:", user_id, cutoff)).fetchall()
     for row in rows:
         purchase = row_to_dict(row)
-        unused = min(remaining, int(purchase["amount_usd_micros"]))
-        remaining -= unused
+        tx_id = purchase["transaction_id"]
+        grant = int(purchase["amount_usd_micros"])
+        if tx_id in holds:
+            unused = min(held_remaining, holds[tx_id], grant)
+            held_remaining -= unused
+        else:
+            unused = min(free_remaining, grant)
+            free_remaining -= unused
         execute(conn,
             "INSERT INTO storekit_deleted_purchases (transaction_id, grant_usd_micros, unused_usd_micros, created_at) "
             "VALUES (?, ?, ?, ?) ON CONFLICT (transaction_id) DO NOTHING",
-            (purchase["transaction_id"], int(purchase["amount_usd_micros"]), unused, utc_now()))
+            (tx_id, grant, unused, utc_now()))
 
 
 @app.post("/v1/auth/sign-out")
 def sign_out(authorization: Annotated[Optional[str], Header()] = None) -> dict[str, bool]:
     """Ends the session the token names. Signing out again is not an error."""
-    user = current_user(authorization)
-    payload = decode_session_token(authorization.removeprefix("Bearer ").strip())
+    user, payload = authenticate_user(authorization)
     with db() as conn:
         if payload.get("jti"):
             execute(conn, "INSERT INTO ended_sessions (jti, user_id, expires_at) VALUES (?, ?, ?) "
                     "ON CONFLICT (jti) DO NOTHING", (payload["jti"], user["id"], int(payload["exp"])))
         else:
-            execute(conn, "UPDATE users SET unnamed_sessions_ended_at = ? WHERE id = ?",
-                    (int(payload["iat"]), user["id"]))
+            iat = int(payload["iat"])
+            execute(conn,
+                    "UPDATE users SET unnamed_sessions_ended_at = "
+                    "CASE WHEN unnamed_sessions_ended_at IS NULL OR unnamed_sessions_ended_at < ? "
+                    "THEN ? ELSE unnamed_sessions_ended_at END WHERE id = ?",
+                    (iat, iat, user["id"]))
     return {"ok": True}
 
 
 @app.delete("/v1/account")
 def delete_account(user: Annotated[dict[str, Any], Depends(current_user)]) -> dict[str, Any]:
-    # App Store Guideline 5.1.1(v): account deletion from inside the app.
-    # Revokes the Apple token grant before removing the user row. A failed
-    # revocation preserves the token so deletion can be retried.
-    # Ledger, reservations, StoreKit transactions, and transcriptions are
-    # removed by ON DELETE CASCADE.
     refresh_token = user.get("apple_refresh_token")
     revoked = revoke_apple_token(refresh_token) if refresh_token else False
     if refresh_token and not revoked:
-        # Preserve the account and revocation token so the user can retry after
-        # an Apple outage instead of permanently losing the means to revoke it.
         raise HTTPException(status_code=503, detail="Could not revoke Apple sign-in. Please try deleting your account again shortly.")
-    # Live recordings stop with the account. What they already sent counts as
-    # used credit in the record kept for refund requests.
-    def stop_recordings() -> None:
+    user_id = user["id"]
+
+    def begin_delete() -> dict[str, int]:
+        _deleting_users[user_id] = _deleting_users.get(user_id, 0) + 1
         for session in list(_realtime_sessions.values()):
-            if session["user_id"] == user["id"] and not session["stopped"]:
+            if session["user_id"] == user_id and not session.get("stopped"):
                 session["stopped"] = True
-                session["relay"].stop(realtime.superseded_error())
-    on_event_loop(stop_recordings)
-    with db() as conn:
-        lock_user(conn, user["id"])
-        remember_deleted_purchases(conn, user["id"])
-        execute(conn, "DELETE FROM users WHERE id = ?", (user["id"],))
-    logger.info("account_deleted", extra={"user_id": user["id"], "apple_token_revoked": revoked})
+                if hasattr(session["relay"], "stop"):
+                    session["relay"].stop(realtime.superseded_error())
+        return live_session_usage_for_user(user_id)
+
+    def end_delete() -> None:
+        remaining = _deleting_users.get(user_id, 0) - 1
+        if remaining <= 0:
+            _deleting_users.pop(user_id, None)
+        else:
+            _deleting_users[user_id] = remaining
+        for session in list(_realtime_sessions.values()):
+            if session["user_id"] == user_id and not session.get("stopped"):
+                session["stopped"] = True
+                if hasattr(session["relay"], "stop"):
+                    session["relay"].stop(realtime.superseded_error())
+
+    live_usage = call_on_event_loop(begin_delete)
+    try:
+        with db() as conn:
+            lock_user(conn, user_id)
+            remember_deleted_purchases(conn, user_id, live_usage=live_usage)
+            execute(conn, "DELETE FROM users WHERE id = ?", (user_id,))
+    finally:
+        call_on_event_loop(end_delete)
+    logger.info("account_deleted", extra={"user_id": user_id, "apple_token_revoked": revoked})
     return {"ok": True, "apple_token_revoked": revoked}
 
 
@@ -2557,8 +2499,6 @@ def transcription_models() -> TranscriptionModelsResponse:
             credit_units_per_minute=credit_units_from_usd_micros(per_minute),
             formatted_per_minute=f"{format_credits(per_minute)}/min",
         ))
-    # This request carries no account, so a user list set by the owner is
-    # checked when a session starts; the app then uploads instead.
     live = RealtimeTranscriptionCatalog(available=realtime_available(), default_model=live_default, models=live_models)
     return TranscriptionModelsResponse(default_model=default, default_model_name=MODEL_NAMES.get(default, default),
                                        models=models, realtime=live)
@@ -2595,8 +2535,6 @@ def storekit_transaction(
 
     product = product_by_id(product_id)
     credit = int(product["credit_usd_micros"])
-    # A sandbox purchase is free for the buyer. It is recorded, so the app can
-    # finish it, and adds credit only for accounts the operator listed.
     if storekit_environment_key(payload.get("environment")) == "SANDBOX" and not sandbox_purchase_adds_credit(user):
         credit = 0
 
@@ -2663,8 +2601,6 @@ def apply_refund_state(conn: Any, *, event: dict[str, Any], transaction: dict[st
                        previous: dict[str, Any], original_grant: int) -> Optional[dict[str, Any]]:
     """Applies a REFUND or REFUND_REVERSED. Returns the response when the event changes nothing."""
     kind, transaction_id, product_id = event["notification_type"], transaction["transaction_id"], transaction["product_id"]
-    # Apple's signedDate is immutable across retries. Only the most recent
-    # snapshot may change state; a late REFUND must not undo a reversal.
     if previous and previous["signed_date"] >= event["signed_date"]:
         return {"ok": True, "ignored": True}
     refunded = kind == "REFUND"
@@ -2673,9 +2609,6 @@ def apply_refund_state(conn: Any, *, event: dict[str, Any], transaction: dict[st
     execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
     if original_grant > 0 and refunded != previously_refunded:
         if refunded:
-            # Apple reports the refunded share of a prorated refund. Only that
-            # share of the pack is taken back, and never more than is left:
-            # the balance does not go below zero.
             share = transaction.get("revocation_percentage")
             prorated = (transaction.get("revocation_type") == "REFUND_PRORATED"
                         and isinstance(share, int) and not isinstance(share, bool) and 0 <= share <= 100_000)
@@ -2687,7 +2620,6 @@ def apply_refund_state(conn: Any, *, event: dict[str, Any], transaction: dict[st
                     "refunded_usd_micros": owed, "recovered_usd_micros": taken})
             amount = -taken
         else:
-            # Rows written before the recovered amount was stored took the whole pack.
             amount = taken if previous.get("refunded_usd_micros") is not None else original_grant
             taken = 0
         if amount:
@@ -2730,7 +2662,6 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
             deleted = row_to_dict(execute(conn, "SELECT * FROM storekit_deleted_purchases WHERE transaction_id = ?",
                                           (transaction_id,)).fetchone())
         if deleted:
-            # The account was deleted after this purchase. Apple is still told how much was used.
             answer = refund_consumption_answer(deleted["grant_usd_micros"], deleted["unused_usd_micros"])
             try:
                 sent = send_refund_consumption(transaction_id, event["environment"], answer)
@@ -2771,19 +2702,26 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
             if kind == "REFUND_DECLINED":
                 execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
             elif original_grant > 0 and not previous.get("is_refunded"):
-                # Credit a transcription in progress is holding is about to be
-                # spent, so it is neither reported as unused nor frozen.
-                in_progress = reserved_balance_for_user(conn, user_id) - refund_held_for_user(conn, user_id)
-                unused = ledger_balance_for_user(conn, user_id) - in_progress - refund_held_for_user(
-                    conn, user_id, excluding_transaction_id=transaction_id)
-                answer = refund_consumption_answer(original_grant, unused)
-                # The customer asked for this credit back, so it cannot be spent
-                # while Apple decides. A decision or the hold's age releases it.
-                execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
-                if answer["unused_usd_micros"]:
-                    execute(conn,
-                        "INSERT INTO storekit_refund_holds (transaction_id, user_id, amount_usd_micros, created_at) "
-                        "VALUES (?, ?, ?, ?)", (transaction_id, user_id, answer["unused_usd_micros"], utc_now()))
+                latest_decision = row_to_dict(execute(
+                    conn,
+                    "SELECT MAX(signed_date) AS signed_date FROM storekit_notification_events "
+                    "WHERE transaction_id = ? AND notification_type IN ('REFUND', 'REFUND_DECLINED', 'REFUND_REVERSED')",
+                    (transaction_id,),
+                ).fetchone()).get("signed_date")
+                superseded_by_decision = (
+                    (previous and previous["signed_date"] >= event["signed_date"])
+                    or (latest_decision is not None and int(latest_decision) >= event["signed_date"])
+                )
+                if not superseded_by_decision:
+                    in_progress = reserved_balance_for_user(conn, user_id) - refund_held_for_user(conn, user_id)
+                    unused = ledger_balance_for_user(conn, user_id) - in_progress - refund_held_for_user(
+                        conn, user_id, excluding_transaction_id=transaction_id)
+                    answer = refund_consumption_answer(original_grant, unused)
+                    execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
+                    if answer["unused_usd_micros"]:
+                        execute(conn,
+                            "INSERT INTO storekit_refund_holds (transaction_id, user_id, amount_usd_micros, created_at) "
+                            "VALUES (?, ?, ?, ?)", (transaction_id, user_id, answer["unused_usd_micros"], utc_now()))
             if answer is None:
                 execute(conn,
                     "INSERT INTO storekit_notification_events (notification_id, user_id, transaction_id, notification_type, signed_date, created_at) "
@@ -2796,8 +2734,6 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
             if ignored:
                 return ignored
     if kind == "CONSUMPTION_REQUEST":
-        # Sent after the hold is committed. A failure here answers Apple with an
-        # error, so Apple delivers the request again and the answer is retried.
         try:
             sent = send_refund_consumption(transaction_id, event["environment"], answer)
         except Exception as exc:
@@ -2850,6 +2786,18 @@ def grant_dev_credit(
     )
 
 
+class _BufferedUpload:
+    """In-memory copy of an uploaded clip so detached streaming tasks never read a closed UploadFile."""
+
+    def __init__(self, data: bytes, filename: Optional[str], content_type: Optional[str]) -> None:
+        self._data = data
+        self.filename = filename
+        self.content_type = content_type
+
+    async def read(self, size: int = -1) -> bytes:
+        return self._data if size < 0 else self._data[:size]
+
+
 @app.post("/v1/transcriptions", response_model=TranscriptionResponse)
 async def create_transcription(
     user: Annotated[dict[str, Any], Depends(current_user)],
@@ -2862,8 +2810,6 @@ async def create_transcription(
     vocabulary: Annotated[Optional[str], Form(max_length=16000)] = None,
     stream: Annotated[bool, Form()] = False,
 ) -> Response:
-    # Reject excess work before loading/decoding the upload. No waiting queue
-    # retains many 24 MB audio buffers on the small production server.
     slots = _transcription_slots
     if not slots.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Transcription service is busy. Please retry shortly.", headers={"Retry-After": "3"})
@@ -2871,12 +2817,11 @@ async def create_transcription(
     worker = None
     try:
         provider_token = active_provider.set(provider_store.current())
-        args = (user, file, audio_seconds, language, model, idempotency_key, parse_context(preferred_languages, vocabulary))
         if not stream:
+            args = (user, file, audio_seconds, language, model, idempotency_key, parse_context(preferred_languages, vocabulary))
             return JSONResponse(await perform_transcription(*args))
-        # The response starts with the first transcript event. Validation, the
-        # balance check, the request-key claim and the credit hold come before
-        # it, so their failures stay ordinary HTTP errors.
+        buffered = _BufferedUpload(await file.read(MAX_AUDIO_BYTES + 1), file.filename, file.content_type)
+        args = (user, buffered, audio_seconds, language, model, idempotency_key, parse_context(preferred_languages, vocabulary))
         events: asyncio.Queue = asyncio.Queue()
         worker = asyncio.create_task(stream_transcription_worker(slots, events, *args))
         _transcription_stream_tasks.add(worker)
@@ -2886,14 +2831,11 @@ async def create_transcription(
             raise first[1]
         return StreamingResponse(
             transcription_event_stream(first, events, user["id"]), media_type="text/event-stream",
-            # no-transform keeps proxies from compressing (and so buffering)
-            # events; nosniff keeps clients from holding them for type sniffing.
-            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+            headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no",
                      "X-Content-Type-Options": "nosniff"},
         )
     finally:
         if provider_token is not None: active_provider.reset(provider_token)
-        # The worker releases its slot itself once it has finished.
         if worker is None: slots.release()
 
 
@@ -2917,14 +2859,11 @@ async def perform_transcription(
     has_context = bool(context["languages"] or context["vocabulary"])
     if has_context:
         fingerprint_fields["dictation_context"] = context
-    # Hashed in place: joining the fields to the audio would copy up to 24 MB.
     digest = hashlib.sha256(audio)
     digest.update(json.dumps(fingerprint_fields, separators=(",", ":")).encode())
     fingerprint = digest.hexdigest()
 
     if request_key:
-        # A retry of a clip already transcribed is answered from what was
-        # saved, before the audio is decoded again.
         def saved_result() -> Optional[dict[str, Any]]:
             with db() as conn:
                 row = row_to_dict(execute(
@@ -2963,18 +2902,12 @@ async def perform_transcription(
                         ).fetchone())
                     live = previous["fingerprint_version"] == REALTIME_FINGERPRINT_VERSION
                     if live:
-                        # A live session used this key first. Its fingerprint covers
-                        # the settings, not the audio, so its result is only replayed
-                        # for a recording of about the same length.
                         if previous["fingerprint"] != realtime_fingerprint(language, context) or (completed and abs(
                                 completed["audio_seconds"] - measured_seconds) > max(2.0, 0.1 * measured_seconds)):
                             raise HTTPException(status_code=409, detail="This request key was already used for a different recording.")
                     elif previous["fingerprint_version"] == 1:
                         if has_context:
                             raise HTTPException(status_code=409, detail="This request key was already used with different preferences.")
-                        # Old fingerprints included the then-current server default.
-                        # Infer a pending legacy model only by an exact full-content
-                        # hash match; completed records supply their original model.
                         candidates = [requested_model] if requested_model is not None else (
                             [completed["model"]] if completed else list(MODEL_PRICING)
                         )
@@ -2990,11 +2923,8 @@ async def perform_transcription(
                         selected_model = previous["selected_model"] or selected_model
                     if completed:
                         if not completed["transcript"]:
-                            # A silent clip was charged once; a retry is not charged again.
                             raise NoSpeechDetected()
                         return transcription_payload(completed, balance_for_user(conn, user["id"]))
-                    # A live clip the app has finished is waited for. One still
-                    # recording, or one the app gave up on, is replaced by this upload.
                     lease_started = previous["realtime_committed_at"] if live else previous["updated_at"]
                     remaining = (REALTIME_COMMIT_GRACE_SECONDS if live else TRANSCRIPTION_PROCESSING_LEASE_SECONDS) - (
                         datetime.now(timezone.utc) - datetime.fromisoformat(lease_started)
@@ -3004,15 +2934,10 @@ async def perform_transcription(
                         raise HTTPException(status_code=409,
                             detail=f"This recording is still being transcribed. Retry in up to {retry_after} seconds.",
                             headers={"Retry-After": retry_after})
-                    # A crashed worker can leave a claim behind. A replacement may
-                    # claim an expired attempt; the old worker must verify ownership
-                    # again before it can write any debit.
                     release_credit_reservation(conn, reservation_id=previous["attempt_id"], user_id=user["id"])
                     if live:
-                        # The live session pays for the audio it already sent.
                         stop_live = True
             if model_retired(selected_model):
-                # An unfinished attempt from before the upstream shutdown.
                 selected_model = resolve_model(None)
             reservation_cost = estimate_reservation_cost(selected_model, measured_seconds)
             reservation_id = reserve_credit(
@@ -3047,19 +2972,21 @@ async def perform_transcription(
                     (user["id"], request_key, reservation_id),
                 )
 
-    # The transaction waits for a pooled connection and the user's row lock. It
-    # runs on a worker thread so other requests and live sessions keep moving.
     try:
         replayed = await off_event_loop(claim)
-    except asyncio.CancelledError:
+    except BaseException:
         if reservation_id:
-            await off_event_loop(release)
+            try:
+                await off_event_loop(release)
+            except Exception:
+                pass
         raise
     if stop_live:
         stop_realtime_sessions(user["id"], request_key)
     if replayed is not None:
         return replayed
 
+    charged = False
     try:
         try:
             if selected_model in MULTILINGUAL_MODELS:
@@ -3081,8 +3008,6 @@ async def perform_transcription(
         try:
             transcript = normalize_transcript(validated_transcript(payload), context["languages"])
         except NoSpeechDetected:
-            # The provider processed and billed the audio. A silent clip is
-            # charged and saved like any other, then reported as no speech.
             transcript = ""
         input_tokens, output_tokens = extract_usage(payload)
         billable_seconds = provider_audio_duration(payload, measured_seconds)
@@ -3098,6 +3023,12 @@ async def perform_transcription(
             charged_cost = cost
             with db() as conn:
                 lock_user(conn, user["id"])
+                existing = row_to_dict(execute(
+                    conn, "SELECT cost_usd_micros FROM transcriptions WHERE id = ? AND user_id = ?",
+                    (transcription_id, user["id"]),
+                ).fetchone())
+                if existing:
+                    return int(existing["cost_usd_micros"]), balance_for_user(conn, user["id"])
                 if request_key:
                     claim = row_to_dict(execute(
                         conn, "SELECT attempt_id FROM transcription_requests WHERE user_id = ? AND request_key = ?",
@@ -3105,13 +3036,8 @@ async def perform_transcription(
                     ).fetchone())
                     if claim.get("attempt_id") != reservation_id:
                         raise HTTPException(status_code=409, detail="A newer attempt is handling this recording. Try again shortly.", headers={"Retry-After": "3"})
-                # Release this request's hold before calculating spendable funds. An
-                # expired hold may already have been cleared by another request, so it
-                # cannot safely be added back to the available balance.
                 release_credit_reservation(conn, reservation_id=reservation_id, user_id=user["id"])
                 available_balance = max(0, balance_for_user(conn, user["id"]))
-                # What this recording was already charged, by a live session
-                # that sent its audio before this upload, is not charged again.
                 owed = max(0, cost - charged_for_recording(conn, user["id"], request_key))
                 charged_cost = min(owed, available_balance)
                 if charged_cost < owed:
@@ -3160,11 +3086,10 @@ async def perform_transcription(
                     )
                 return charged_cost, balance_for_user(conn, user["id"])
 
-        # The provider has done the work and billed it. A brief database fault
-        # must not turn that into a free clip, so the charge is tried again.
         for attempt in range(DEBIT_ATTEMPTS):
             try:
                 charged_cost, balance = await off_event_loop(record_charge)
+                charged = True
                 break
             except HTTPException:
                 raise
@@ -3175,9 +3100,8 @@ async def perform_transcription(
                 await asyncio.sleep(0.5 * (attempt + 1))
 
     finally:
-        # Covers upstream failures, malformed results, accounting failures and
-        # cancellation as well as success; a failed request must not strand credit.
-        await off_event_loop(release)
+        if not charged:
+            await off_event_loop(release)
 
     logger.info(
         "transcription_completed",
@@ -3197,19 +3121,10 @@ async def perform_transcription(
     }, balance)
 
 
-# Live transcription. The app streams a clip over a WebSocket while it records
-# and sees the text as it is spoken; realtime.py relays the audio to the
-# provider. Sessions live in this process, so one server instance is assumed:
-# startup releases every live hold and unfinished live request key.
 _realtime_sessions: dict[str, dict[str, Any]] = {}
+_deleting_users: dict[str, int] = {}
 _realtime_opening = 0
-# Live audio is charged for every second sent to the provider, however the
-# session ends: the provider bills it and its text was shown as it was spoken.
-# A session saves what it owes every few seconds, so a server that stops
-# without warning still charges it at the next start.
 REALTIME_METER_SAVE_SECONDS = 5
-# Set by a stop signal. Uvicorn then closes each WebSocket with 1012, and only
-# then does 1012 end a live session as server_restarting.
 _server_stopping = False
 
 
@@ -3218,7 +3133,7 @@ def watch_for_server_stop() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         previous = signal.getsignal(sig)
         if not callable(previous):
-            continue  # SIG_DFL or SIG_IGN: keep the default behaviour.
+            continue
 
         def note_stop(signum: int, frame: Any, previous: Callable[..., Any] = previous) -> None:
             global _server_stopping
@@ -3228,7 +3143,7 @@ def watch_for_server_stop() -> None:
         try:
             signal.signal(sig, note_stop)
         except ValueError:
-            return  # Only the main thread handles signals; the test client runs the app in another.
+            return
 
 
 def active_realtime_sessions() -> int:
@@ -3274,7 +3189,7 @@ async def realtime_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
     try:
         await websocket.send_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     except Exception:
-        pass  # The app has gone. A finished clip is saved for its upload to replay.
+        pass
 
 
 async def end_realtime_socket(websocket: WebSocket, error: realtime.RealtimeError) -> None:
@@ -3291,6 +3206,8 @@ async def realtime_start_options(websocket: WebSocket) -> tuple[str, Optional[st
         message = await asyncio.wait_for(websocket.receive(), realtime.START_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         raise realtime.RealtimeError("timeout", 408, "The app did not start the recording.") from None
+    except Exception:
+        raise realtime.RealtimeError("disconnected", 499, "The app disconnected before the recording started.") from None
     if message["type"] == "websocket.disconnect":
         raise realtime.RealtimeError("disconnected", 499, "The app disconnected before the recording started.")
     text = message.get("text")
@@ -3303,7 +3220,6 @@ async def realtime_start_options(websocket: WebSocket) -> tuple[str, Optional[st
     if data.get("format") != realtime.AUDIO_FORMAT:
         raise realtime.protocol_error(f"Audio must be {realtime.AUDIO_FORMAT}.")
     fields: dict[str, Optional[str]] = {}
-    # The same limits as the upload form.
     for name, limit in (("model", 128), ("language", 32), ("preferred_languages", 256), ("vocabulary", 16000)):
         value = data.get(name)
         if value is not None and (not isinstance(value, str) or len(value) > limit):
@@ -3326,7 +3242,6 @@ async def open_realtime_session(websocket: WebSocket, user: dict[str, Any]) -> d
         raise realtime.RealtimeError("realtime_unavailable", 403,
                                      "Live transcription is not available. Upload the recording instead.")
     if RATE_LIMIT_ENABLED:
-        # The HTTP rate limit middleware does not see WebSockets.
         allowed, retry_after = check_rate_limit(websocket, limit=REALTIME_RATE_LIMIT_PER_WINDOW,
                                                 window_seconds=RATE_LIMIT_WINDOW_SECONDS)
         if not allowed:
@@ -3336,14 +3251,16 @@ async def open_realtime_session(websocket: WebSocket, user: dict[str, Any]) -> d
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request_key):
         raise realtime.RealtimeError("invalid_request", 400, "Invalid transcription request key.")
     model, language, context = await realtime_start_options(websocket)
-    # A new clip ends the user's earlier ones still recording, so they leave room for it.
-    # They are stopped only once this clip is accepted: a refused start leaves them recording.
     global _realtime_opening
     if (active_realtime_sessions() + _realtime_opening - len(stoppable_realtime_sessions(user_id))
             >= MAX_CONCURRENT_REALTIME_SESSIONS):
         raise realtime.RealtimeError("busy", 503, "Live transcription is busy. Upload the recording instead.",
                                      retry_after=3)
-    provider = provider_store.current()
+    try:
+        provider = provider_store.current()
+    except Exception:
+        logger.exception("realtime_provider_config_failed", extra={"user_id": user_id})
+        raise realtime_internal_error() from None
     languages, keywords, prompt = multilingual_hints(context, language)
     hold = max(MIN_TRANSCRIPTION_RESERVATION_USD_MICROS, realtime_cost(model, 60))
     reservation_id = ""
@@ -3375,19 +3292,41 @@ async def open_realtime_session(websocket: WebSocket, user: dict[str, Any]) -> d
             execute(conn, "DELETE FROM transcription_requests WHERE user_id = ? AND request_key = ? "
                     "AND attempt_id = ? AND transcription_id IS NULL", (user_id, request_key, reservation_id))
 
-    # Sessions being opened count towards the limit while their claim is on its thread.
     _realtime_opening += 1
     try:
         await off_event_loop(claim)
+    except realtime.RealtimeError:
+        raise
     except HTTPException as exc:
+        if reservation_id:
+            try:
+                await off_event_loop(unclaim)
+            except Exception:
+                pass
         raise realtime_http_error(exc) from None
     except asyncio.CancelledError:
         if reservation_id:
-            await off_event_loop(unclaim)
+            try:
+                await off_event_loop(unclaim)
+            except Exception:
+                pass
         raise
+    except Exception:
+        if reservation_id:
+            try:
+                await off_event_loop(unclaim)
+            except Exception:
+                pass
+        logger.exception("realtime_claim_failed", extra={"user_id": user_id})
+        raise realtime_internal_error() from None
     finally:
         _realtime_opening -= 1
-    # One recording at a time.
+    if user_id in _deleting_users:
+        try:
+            await off_event_loop(unclaim)
+        except Exception:
+            pass
+        raise realtime.superseded_error()
     stop_realtime_sessions(user_id)
     session: dict[str, Any] = {
         "id": str(uuid.uuid4()), "user_id": user_id, "request_key": request_key, "model": model,
@@ -3419,14 +3358,16 @@ async def extend_realtime_hold(session: dict[str, Any], seconds: float) -> None:
     model, held = session["model"], session["held"]
     owed = realtime_cost(model, seconds, minimum=False)
     if seconds - session["metered_seconds"] >= REALTIME_METER_SAVE_SECONDS:
-        def meter() -> None:
+        def meter() -> int:
             with db() as conn:
-                execute(conn, "UPDATE credit_reservations SET used_usd_micros = ? WHERE id = ? AND user_id = ?",
-                        (owed, session["reservation_id"], session["user_id"]))
+                return execute(conn, "UPDATE credit_reservations SET used_usd_micros = ? WHERE id = ? AND user_id = ?",
+                               (owed, session["reservation_id"], session["user_id"])).rowcount
         try:
-            await off_event_loop(meter)
+            updated = await off_event_loop(meter)
         except HTTPException as exc:
             raise realtime_http_error(exc) from None
+        if not updated:
+            raise realtime.superseded_error()
         session["metered_seconds"] = seconds
     needed = realtime_cost(model, seconds + REALTIME_HOLD_AHEAD_SECONDS)
     if needed <= held or (session["holds_all_credit"] and owed <= held):
@@ -3444,7 +3385,6 @@ async def extend_realtime_hold(session: dict[str, Any], seconds: float) -> None:
             raise realtime.RealtimeError("credit_exhausted", 402, "Your credit ran out during this recording.") from None
         raise realtime_http_error(exc) from None
     if added is None:
-        # An upload of this recording took over and released the hold.
         raise realtime.superseded_error()
     session["held"] += added
     session["holds_all_credit"] = added < wanted
@@ -3478,8 +3418,6 @@ async def finish_realtime_relay(session: dict[str, Any]) -> tuple[realtime.Relay
         except NoSpeechDetected:
             if max(result.forwarded_seconds, result.usage_seconds) <= 0:
                 raise
-            # A silent clip is saved like an upload's: charged once, and an upload
-            # with the same request key is told "no speech" instead of being charged again.
             transcript = ""
         return result, transcript
     except realtime.RealtimeError:
@@ -3496,8 +3434,6 @@ def save_realtime_transcription(session: dict[str, Any], result: realtime.RelayR
     user_id, model = session["user_id"], session["model"]
     seconds = max(result.forwarded_seconds, result.usage_seconds)
     cost = realtime_cost(model, seconds)
-    # One ID for every attempt to save this clip: an attempt that committed
-    # without its caller learning so is found again, not charged again.
     transcription_id = session.setdefault("transcription_id", str(uuid.uuid4()))
     try:
         with db() as conn:
@@ -3597,9 +3533,6 @@ def release_realtime_session(session: dict[str, Any], *, cost: int = 0) -> int:
     user_id = session["user_id"]
     with db() as conn:
         lock_user(conn, user_id)
-        # The clip may have been saved and charged by a transaction whose caller
-        # was cancelled before it learned the result. What the database says
-        # decides, not what the caller remembers: a saved clip owes nothing more.
         saved = row_to_dict(execute(
             conn, "SELECT transcription_id FROM transcription_requests "
             "WHERE user_id = ? AND request_key = ? AND attempt_id = ?",
@@ -3613,17 +3546,10 @@ def release_realtime_session(session: dict[str, Any], *, cost: int = 0) -> int:
             "AND attempt_id = ? AND transcription_id IS NULL",
             (user_id, session["request_key"], session["reservation_id"]),
         )
-        # An upload that took this recording over released this hold and may hold
-        # the same credit itself. The audio already transcribed is still owed, so
-        # it is charged against the ledger, not against what other holds leave free.
-        # If another server start already charged this session as interrupted,
-        # or this release already ran once, only the audio sent since is owed.
         settled = execute(conn, "SELECT COALESCE(SUM(-amount_usd_micros), 0) AS total FROM credit_ledger "
                           "WHERE user_id = ? AND source_id IN (?, ?)",
                           (user_id, f"realtime-hold:{session['reservation_id']}",
                            f"realtime:{session['id']}")).fetchone()
-        # An upload of the same recording may have been charged first; the
-        # recording is paid for once.
         prior = max(int(row_to_dict(settled)["total"] or 0),
                     charged_for_recording(conn, user_id, session["request_key"]))
         charged = min(max(0, cost - prior), max(0, ledger_balance_for_user(conn, user_id)))
@@ -3642,7 +3568,6 @@ async def end_unfinished_realtime(websocket: WebSocket, session: dict[str, Any],
     try:
         charged = await settle_unfinished_realtime(session, cost)
     except Exception as exc:
-        # A deleted account takes its hold and request key with it.
         if not (isinstance(exc, HTTPException) and exc.status_code == 401):
             logger.exception("realtime_release_failed", extra={"user_id": session["user_id"], "session_id": session["id"]})
     logger.info("realtime_ended", extra={
@@ -3654,8 +3579,6 @@ async def end_unfinished_realtime(websocket: WebSocket, session: dict[str, Any],
 
 @app.websocket("/v1/realtime/transcriptions")
 async def realtime_transcription(websocket: WebSocket) -> None:
-    # Refused before the handshake completes, which the app sees as HTTP 403
-    # and treats like an older server: it uploads the recording instead.
     if realtime.PROTOCOL not in websocket.scope.get("subprotocols", []):
         await websocket.close(1008)
         return
@@ -3679,8 +3602,8 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             result, transcript = await finish_realtime_relay(session)
             done = await save_finished_realtime(session, result, transcript)
         except realtime.RealtimeError as exc:
-            settled = True
             await end_unfinished_realtime(websocket, session, exc)
+            settled = True
             return
         settled = True
         if not transcript:
@@ -3694,7 +3617,6 @@ async def realtime_transcription(websocket: WebSocket) -> None:
     finally:
         _realtime_sessions.pop(session["id"], None)
         if not settled:
-            # Cancelled with the server. The audio already sent is still charged.
             try:
                 relay = session["relay"]
                 owed = realtime_cost(

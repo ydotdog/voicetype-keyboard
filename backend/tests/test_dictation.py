@@ -24,6 +24,7 @@ from dictation import multilingual_hints, normalize_transcript, parse_context, p
     ('他说: "你好! 明天见。"', [], '他说：“你好！ 明天见。”'),
     ("今日は図書館です。明天見.", ["zh-Hans", "ja"], "今日は図書館です。明天见。"),
     ("让我想想...", [], "让我想想……"),
+    ("今日は晴れです。你好, 明天见!", [], "今日は晴れです。你好，明天见！"),
     ("金额1,234.56元, 网址example.com.", [], "金额1,234.56元，网址example.com。"),
 ])
 def test_output_normalization(source, languages, expected):
@@ -106,7 +107,6 @@ def test_multilingual_hints_map_languages_and_keywords():
     assert "繁體中文" in prompt and "龔玥" not in prompt
     assert multilingual_hints(parse_context('["ja"]'))[0] == ["ja"]
     assert multilingual_hints(parse_context(), "EN") == (["en"], [], None)
-    # The provider rejects a whole request over one malformed code.
     assert multilingual_hints(parse_context(), "english")[0] == []
     assert multilingual_hints(parse_context(), "zh-HK")[0] == ["zh-hk"]
 

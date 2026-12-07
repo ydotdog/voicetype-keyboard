@@ -42,8 +42,6 @@ struct RecoverableRecording: Codable {
     }
 }
 
-/// Each request owns an independent metadata/audio pair. Replacing one job is
-/// committed by an atomic metadata write before the previous audio is removed.
 @MainActor
 final class RecordingRecoveryQueue {
     let directory: URL
@@ -96,8 +94,6 @@ final class RecordingRecoveryQueue {
             return true
         } catch {
             if saved.fileURL != sourceURL { try? FileManager.default.removeItem(at: saved.fileURL) }
-            // Keep the new finalized source in memory and any previous durable
-            // metadata/audio on disk. Callers must not upload until save succeeds.
             saved.fileURL = sourceURL
             recordings[saved.requestID] = saved
             return false
@@ -121,8 +117,6 @@ final class RecordingRecoveryQueue {
             legacyRequestID = nil
         }
         recordings.removeValue(forKey: id)
-        // Only an empty folder goes: one a recording could not be read from
-        // at launch is still in it, and stays for the next launch.
         if recordings.isEmpty,
            (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?.isEmpty == true {
             try? FileManager.default.removeItem(at: directory)
@@ -130,7 +124,6 @@ final class RecordingRecoveryQueue {
     }
 
     func removeAll() throws {
-        // Volatile originals may live outside the queue during disk pressure.
         let originals = recordings.values.map(\.fileURL)
         if FileManager.default.fileExists(atPath: directory.path) {
             try FileManager.default.removeItem(at: directory)
@@ -163,7 +156,6 @@ final class RecordingRecoveryQueue {
             recordings[legacy.requestID] = legacy
             guard save(legacy) else { return }
         }
-        // A committed new record exists before retiring the old single slot.
         try? FileManager.default.removeItem(at: legacyURL)
         if recordings[legacy.requestID]?.fileURL != legacy.fileURL {
             try? FileManager.default.removeItem(at: legacy.fileURL)

@@ -77,8 +77,6 @@ targets:
       - path: VoiceTypeKeyboard
       - path: Shared
       - path: VoiceTypeKeyboardShared
-      # The keyboard records and transcribes by itself, with the same client
-      # and settings as the app.
       - path: VoiceType/Services/BackendClient.swift
       - path: VoiceType/Services/DictationPreferences.swift
       - path: VoiceType/Services/LiveTranscription.swift

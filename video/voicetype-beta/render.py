@@ -60,7 +60,6 @@ def scene(k,t,duration,version='general'):
  if k=='hook':
   txt(im,'长消息，',92,298,112)
   txt(im,'懒得打？',92,435,128,GOLD)
-  # Deliberately stylized message illustration, not a fabricated product capture.
   y=718+30*(1-ease(t/.65));rr(im,(92,y,900,y+288),40,(36,39,44),outline=(62,65,70),width=2)
   txt(im,'正在输入…',134,y+38,28,GRAY,False)
   full='明天下午三点，和 Alex 确认\n下周的项目安排，再把会议\n纪要发给大家……'
@@ -77,7 +76,6 @@ def scene(k,t,duration,version='general'):
   line(im,'对方收文字。',92,440,105,(180,119,8),start=.14,t=t)
   rr(im,(92,700,900,888),38,INK)
   wave(im,t,153,794,687,77,GOLD)
-  # Audio-to-text visual translation; no elapsed-speed claim.
   a=ease((t-.65)/.8);yy=995+90*(1-a)
   rr(im,(92,yy,900,yy+346),38,(255,255,255),outline=(216,218,212),width=2)
   rr(im,(128,yy+43,556,yy+103),14,(255,225,155))
@@ -88,7 +86,6 @@ def scene(k,t,duration,version='general'):
   txt(im,'场景示意 · 识别结果请检查后发送',94,1580,23,(111,114,114),False)
  elif k=='product':
   line(im,'开口，把话写下来。',92,274,73,t=t)
-  # Slide and settle native Simulator home with readable scale.
   xx=154+80*(1-ease(t/.6));yy=500+30*math.sin(t*.45)
   phone(im,'simulator-home.png',xx,yy,540)
   capsule(im,'01',717,620,96)
@@ -99,9 +96,7 @@ def scene(k,t,duration,version='general'):
  elif k=='vocabulary':
   line(im,'常说的专有名词，',92,272, 70,c,t=t)
   line(im,'自己加入词库。',92,366,84,(180,119,8),start=.1,t=t)
-  # Real native UI, cropped in the edit for a readable vocabulary close-up.
   shot=Image.open(A/'simulator-dictation.png').convert('RGB')
-  # Source rectangle includes the personal-vocabulary section and genuine helper text.
   crop=shot.crop((45,1370,1245,2425));crop=crop.resize((808,741),Image.Resampling.LANCZOS)
   y=659+40*(1-ease(t/.6));rr(im,(80,y-12,912,y+753),38,(214,216,210))
   mask=Image.new('L',crop.size);ImageDraw.Draw(mask).rounded_rectangle((0,0,808,741),28,fill=255)
@@ -113,7 +108,6 @@ def scene(k,t,duration,version='general'):
   txt(im,'词汇作为识别提示，结果请核对',94,1705,24,(103,109,110),False)
  elif k=='pricing':
   line(im,'不想再多一份月费？',92,293, 68,t=t)
-  # Giant clear purchase-model promise, without implying free or superiority.
   line(im,'无订阅',88,490,168,GOLD,start=.18,t=t)
   line(im,'按用量付费',92,740,104,start=.45,t=t)
   d=ImageDraw.Draw(im)
@@ -127,7 +121,6 @@ def scene(k,t,duration,version='general'):
   line(im,'最懒得打的话，',92,422,96,GOLD,start=.1,t=t)
   line(im,'来试试。',92,548,108,start=.23,t=t)
   capsule(im,'TestFlight 公测招募',92,739,628,GOLD,INK,38)
-  # Stable QR held for the whole final scene, large enough after recompression.
   qr=picture('testflight-qr.png',384)
   im.paste(qr,(94,887))
   txt(im,'iPhone',526,917,49)
@@ -138,7 +131,6 @@ def scene(k,t,duration,version='general'):
   txt(im,'testflight.apple.com/join/RrfrXxvD',94,1430, 32,GRAY,False)
   txt(im,'无订阅 · 按量付费 · 需联网转写',94,1540,30,GRAY,False)
   txt(im,'测试额度以 App 内显示为准',94,1600,26,GRAY,False)
- # Discreet moving editorial progress bar inside vertical safe zone.
  p=min(1,t/max(.1,duration));rr(im,(94,1818,902,1822),2,(195,197,191) if light else (63,65,65));rr(im,(94,1818,94+808*p,1822),2,(170,117,18) if light else GOLD)
  return im
 
@@ -146,7 +138,6 @@ def frame(plan,t,version='general'):
  for i,s in enumerate(plan['scenes']):
   if t<s['start']+s['duration'] or i==len(plan['scenes'])-1:break
  u=t-s['start'];im=scene(s['key'],u,s['duration'],version)
- # Short directional gold wipe between chapters, no long blank fades.
  if i>0 and u<.22:
   p=smooth(u/.22);x=int(-W+2*W*p)
   ImageDraw.Draw(im).polygon([(x-120,0),(x+W,0),(x+W-120,H),(x-240,H)],fill=GOLD)

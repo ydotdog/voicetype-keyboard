@@ -8,7 +8,6 @@ import ast
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1]
-# Starlette runs these in a thread pool, and so does off_event_loop.
 SOURCES = ["main.py", "provider_admin.py", "realtime.py", "dictation.py"]
 
 
@@ -49,12 +48,11 @@ def test_coroutines_do_not_run_database_work_themselves():
         for node in ast.walk(tree):
             if not isinstance(node, ast.AsyncFunctionDef):
                 continue
-            # A function defined inside a coroutine blocks only where it is called.
             local = {inner.name for inner in own_nodes(node) if isinstance(inner, ast.FunctionDef)
                      and called_names(inner) & blocking}
             for call in own_nodes(node):
                 if node.name == "lifespan":
-                    continue  # Startup: nothing is being served yet.
+                    continue
                 if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in blocking | local:
                     offenders.append(f"{source}:{call.lineno} {node.name} calls {call.func.id}()")
     assert offenders == []

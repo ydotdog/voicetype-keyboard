@@ -11,7 +11,6 @@ struct TranscriptSnapshot: Codable, Equatable, Identifiable {
 
 enum SharedTranscriptStore {
     private static let latestTranscriptKey = "latestTranscript"
-    /// One list per account, as written before each result had its own key.
     private static let legacyHistoryKey = "transcriptHistory"
     private static let entryKey = "transcriptEntry"
     private static let ownerKey = "transcriptOwner"
@@ -28,13 +27,11 @@ enum SharedTranscriptStore {
         return decoder
     }()
 
-    /// One result as stored. `order` places it in History, newest first.
     private struct Entry: Codable {
         let snapshot: TranscriptSnapshot
         let order: Double
     }
 
-    /// Gives each write in this process a later place than the one before.
     private final class OrderClock: @unchecked Sendable {
         private let lock = NSLock()
         private var last = 0.0
@@ -48,16 +45,6 @@ enum SharedTranscriptStore {
 
     private static let clock = OrderClock()
 
-    // Each account's history is stored under its own keys. The keyboard
-    // finishes a clip on its own, so a result for one account can be written
-    // after the app has moved to another, and the keyboard can be ended before
-    // it takes the result back. Kept apart, such a result is never among what
-    // the app reads for the account it is on.
-    //
-    // Each result is stored under its own key as well. The app and the
-    // keyboard both add results, and neither can see what the other is about
-    // to write: one list rewritten whole by both would lose whichever result
-    // was written first.
     private static var defaults: UserDefaults? { UserDefaults(suiteName: AppConstants.appGroup) }
 
     private static func key(_ base: String, _ owner: String?) -> String {
@@ -66,12 +53,8 @@ enum SharedTranscriptStore {
 
     private static func entryPrefix(_ owner: String?) -> String { "\(entryKey).\(owner ?? "")." }
 
-    /// The account the app is on. Only the app sets it, through `use(owner:)`.
     static var owner: String? { defaults?.string(forKey: ownerKey) }
 
-    /// Makes `owner` the account whose history is read and written, and
-    /// removes what is stored for any other account. History written before
-    /// accounts were kept apart becomes this account's.
     static func use(owner id: String?) {
         guard let defaults else { return }
         guard let id, !id.isEmpty else {
@@ -94,7 +77,6 @@ enum SharedTranscriptStore {
         for stored in defaults.dictionaryRepresentation().keys where stored.hasPrefix(entryKey + ".") && !stored.hasPrefix(mine) {
             defaults.removeObject(forKey: stored)
         }
-        // Move a list written by an earlier version to one key per result.
         let legacy = legacyEntries(for: id, defaults: defaults)
         if !legacy.isEmpty {
             for entry in legacy where defaults.data(forKey: mine + entry.snapshot.id) == nil {
@@ -123,8 +105,6 @@ enum SharedTranscriptStore {
         return Array(entries(for: owner, defaults: defaults).prefix(maximumHistoryCount).map(\.snapshot))
     }
 
-    /// Writes a result for the account its clip was sent as, whichever
-    /// account the app is on by now.
     static func publish(_ snapshot: TranscriptSnapshot, for owner: String) {
         setLatest(snapshot, for: owner)
     }
@@ -140,7 +120,6 @@ enum SharedTranscriptStore {
         defaults.synchronize()
     }
 
-    /// Removes every account's history.
     static func clear() {
         guard let defaults else { return }
         for base in [latestTranscriptKey, legacyHistoryKey, entryKey] {
@@ -152,7 +131,6 @@ enum SharedTranscriptStore {
         defaults.synchronize()
     }
 
-    /// Takes back one result written for `owner`.
     static func remove(id: String, for owner: String) {
         guard let defaults else { return }
         if latest(for: owner).id == id { defaults.removeObject(forKey: key(latestTranscriptKey, owner)) }
@@ -169,15 +147,12 @@ enum SharedTranscriptStore {
         defaults.synchronize()
     }
 
-    /// A recovered older clip belongs in History, not in `latest`.
     static func appendHistory(_ snapshot: TranscriptSnapshot) {
         guard let defaults else { return }
         add(snapshot, owner: owner, defaults: defaults)
         defaults.synchronize()
     }
 
-    /// Changes the text of a result already in History, leaving its place
-    /// and every other result as they are.
     static func update(_ snapshot: TranscriptSnapshot) {
         guard let defaults else { return }
         let owner = owner
@@ -190,8 +165,6 @@ enum SharedTranscriptStore {
         defaults.synchronize()
     }
 
-    /// Puts back results kept aside, oldest last, without touching any
-    /// that were written meanwhile.
     static func restore(_ snapshots: [TranscriptSnapshot]) {
         guard let defaults else { return }
         let owner = owner
@@ -215,7 +188,6 @@ enum SharedTranscriptStore {
         defaults.set(data, forKey: entryPrefix(owner) + entry.snapshot.id)
     }
 
-    /// Every result stored for `owner`, newest first.
     private static func entries(for owner: String?, defaults: UserDefaults) -> [Entry] {
         let prefix = entryPrefix(owner)
         var found: [String: Entry] = [:]
@@ -229,7 +201,6 @@ enum SharedTranscriptStore {
         return found.values.sorted { ($0.order, $0.snapshot.id) > ($1.order, $1.snapshot.id) }
     }
 
-    /// The list an earlier version wrote, placed below everything newer.
     private static func legacyEntries(for owner: String?, defaults: UserDefaults) -> [Entry] {
         guard let data = defaults.data(forKey: key(legacyHistoryKey, owner)),
               let snapshots = try? decoder.decode([TranscriptSnapshot].self, from: data) else { return [] }

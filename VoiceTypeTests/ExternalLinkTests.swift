@@ -10,7 +10,6 @@ struct ExternalLinkTests {
         state.handleIncomingURL(try #require(URL(string: "voicetype://keyboard")))
         let first = try #require(state.homeRequestID)
         #expect(state.keyboardSetupRequestID == nil)
-        // Each delivery is a new request, so Home comes back from any tab.
         state.handleIncomingURL(try #require(URL(string: "voicetype://keyboard")))
         #expect(state.homeRequestID != first)
     }

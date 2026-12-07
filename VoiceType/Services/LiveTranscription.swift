@@ -2,13 +2,11 @@
 import Foundation
 import os
 
-/// What the service speaks at `/v1/realtime/transcriptions`.
 enum LiveTranscriptionProtocol {
     static let name = "voicetype.realtime.v1"
     static let audioFormat = "pcm_s16le_24000_mono"
     static let sampleRate: Double = 24_000
     static let bytesPerSecond = 48_000
-    /// 100 ms of audio.
     static let frameBytes = 4_800
 }
 
@@ -17,25 +15,19 @@ enum LiveTranscriptionMessage: Equatable, Sendable {
     case data(Data)
 }
 
-/// A WebSocket to the service. `close()` may be called more than once, and
-/// makes pending sends and receives throw.
 protocol LiveTranscriptionTransport: AnyObject, Sendable {
     func send(_ message: LiveTranscriptionMessage) async throws
     func receive() async throws -> LiveTranscriptionMessage
     func close()
 }
 
-/// A WebSocket on its own URLSession, so closing it cancels nothing else.
 final class URLSessionLiveTranscriptionTransport: LiveTranscriptionTransport, @unchecked Sendable {
     private let session: URLSession
     private let task: URLSessionWebSocketTask
 
     init(request: URLRequest) {
         let configuration = URLSessionConfiguration.default
-        // Live audio is about 3 MB a minute; Low Data Mode uploads the
-        // recording instead.
         configuration.allowsConstrainedNetworkAccess = false
-        // Fail at once without a connection. The upload waits for one.
         configuration.waitsForConnectivity = false
         session = URLSession(configuration: configuration)
         task = session.webSocketTask(with: request)
@@ -65,16 +57,9 @@ final class URLSessionLiveTranscriptionTransport: LiveTranscriptionTransport, @u
 }
 
 enum LiveTranscriptionOutcome: Sendable {
-    /// The service transcribed, charged and saved the recording.
     case transcribed(TranscriptionResponse)
-    /// An upload would fail the same way, such as for a silent recording.
     case rejected(BackendClientError)
-    /// The recording was thrown away.
     case cancelled
-    /// Upload the recording with the same request ID. The service then
-    /// returns the live transcript if it finished after all, or transcribes
-    /// the upload and charges the live audio it already sent on. `code` is
-    /// the service's reason, when it gave one.
     case upload(code: String?)
 }
 
@@ -83,9 +68,6 @@ private enum LiveOutgoingMessage: Sendable {
     case commit(TimeInterval)
 }
 
-/// Takes microphone frames from any thread and queues them to send. Gives
-/// up once 10 seconds of audio are waiting: a connection that slow can't
-/// return the transcript in time, so the recording is uploaded instead.
 final class LiveAudioInput: Sendable {
     static let backlogLimit = 100
 
@@ -112,7 +94,6 @@ final class LiveAudioInput: Sendable {
                 return true
             }
             state.unsent += 1
-            // Queued under the lock, so no frame follows `close()`.
             outgoing.yield(.audio(frame))
             return false
         }
@@ -132,21 +113,14 @@ final class LiveAudioInput: Sendable {
     }
 }
 
-/// Streams one recording to the service while it is spoken, and gets its
-/// transcript soon after it stops.
 @MainActor
 final class LiveTranscriptionSession {
     private static let log = Logger(subsystem: "com.kyleqi.voicetype", category: "LiveTranscription")
 
     let requestID: UUID
     let model: String
-    /// The languages and words the session was started with. An upload of
-    /// the same recording must send the same ones to use its result.
     let context: DictationContext
-    /// Where captured audio is delivered, from any thread.
     let audio: LiveAudioInput
-    /// Whether the service was told the recording ended. It then finishes
-    /// the transcript even if the keyboard goes away.
     private(set) var isCommitted = false
     private(set) var outcome: LiveTranscriptionOutcome?
 
@@ -158,9 +132,6 @@ final class LiveTranscriptionSession {
     private var tasks: [Task<Void, Never>] = []
     private var waiters: [CheckedContinuation<LiveTranscriptionOutcome, Never>] = []
 
-    /// `onPartial` gets the text heard so far, a preview only.
-    /// `resultTimeout` is how long to wait for the transcript after
-    /// `commit`, before uploading the recording instead.
     init(
         requestID: UUID, model: String, context: DictationContext,
         transport: any LiveTranscriptionTransport, resultTimeout: Duration = .seconds(15),
@@ -188,8 +159,6 @@ final class LiveTranscriptionSession {
         ]
     }
 
-    /// Ends the recording. `audioSeconds` is its length as recorded, which
-    /// the service checks against the audio it received.
     func commit(audioSeconds: TimeInterval) {
         guard outcome == nil, !isCommitQueued else { return }
         isCommitQueued = true
@@ -200,13 +169,11 @@ final class LiveTranscriptionSession {
         tasks.append(Task {
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
-            // The service still finishes, and the upload returns its result.
             Self.log.notice("Live transcription result timed out")
             self.settle(.upload(code: "timeout"))
         })
     }
 
-    /// Waits for the outcome. Cancelling the waiting task ends the session.
     func result() async -> LiveTranscriptionOutcome {
         if let outcome { return outcome }
         return await withTaskCancellationHandler {
@@ -222,14 +189,11 @@ final class LiveTranscriptionSession {
         }
     }
 
-    /// Throws the recording away. The service stops at once and charges
-    /// the audio it already sent on.
     func cancel() {
         guard outcome == nil else { return }
         settle(.cancelled, closing: false)
         let transport = transport
         Task.detached {
-            // Sending can't be cancelled, so give up after two seconds.
             let deadline = Task {
                 try? await Task.sleep(for: .seconds(2))
                 transport.close()
@@ -240,9 +204,6 @@ final class LiveTranscriptionSession {
         }
     }
 
-    /// Stops the session without throwing the recording away. A committed
-    /// recording still finishes on the service, and its upload returns that
-    /// transcript; one still being recorded is cancelled.
     func end() {
         guard outcome == nil else { return }
         if isCommitQueued {
@@ -254,7 +215,6 @@ final class LiveTranscriptionSession {
 
     private func sendAll(_ messages: AsyncStream<LiveOutgoingMessage>) async {
         do {
-            // Nothing more goes out once the session ends, besides a cancel.
             guard outcome == nil else { return }
             try await transport.send(.text(Self.startMessage(model: model, context: context)))
             for await message in messages {
@@ -294,8 +254,6 @@ final class LiveTranscriptionSession {
         case "ready":
             Self.log.info("Live transcription ready; model=\(self.model, privacy: .public)")
         case "partial":
-            // The service sends all the text so far, or only its end when
-            // `truncated`.
             let heard = (event.text ?? "").drop(while: \.isWhitespace)
             guard !heard.isEmpty else { return }
             onPartial(event.truncated == true ? "…" + heard : String(heard))
@@ -309,7 +267,6 @@ final class LiveTranscriptionSession {
             Self.log.notice("Live transcription ended: \(event.code ?? "unknown", privacy: .public)")
             settle(Self.outcome(code: event.code, status: event.status, detail: event.detail))
         default:
-            // Events a newer service adds.
             break
         }
     }
@@ -338,8 +295,6 @@ final class LiveTranscriptionSession {
         }
     }
 
-    /// Languages and words are JSON text, exactly as the upload form sends
-    /// them, so an upload of the same recording matches this session.
     static func startMessage(model: String, context: DictationContext) throws -> String {
         let encoder = JSONEncoder()
         func json(_ values: [String]) throws -> String? {
@@ -359,9 +314,6 @@ final class LiveTranscriptionSession {
     }
 }
 
-/// Converts captured audio of any format (or the keyboard's raw mono 16-bit
-/// PCM) to the service's 24 kHz mono PCM and cuts it into 100 ms frames.
-/// Not thread safe.
 final class LivePCMConverter {
     static let outputFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: LiveTranscriptionProtocol.sampleRate,
@@ -387,8 +339,6 @@ final class LivePCMConverter {
         self.onFrame = onFrame
     }
 
-    /// Creates a converter for raw mono 16-bit little-endian PCM samples at
-    /// `sampleRate`, matching what the keyboard's capture delivers.
     convenience init?(pcm16MonoSampleRate sampleRate: Double, onFrame: @escaping @Sendable (Data) -> Void) {
         guard sampleRate.isFinite, (8_000...96_000).contains(sampleRate),
               let format = AVAudioFormat(
@@ -402,7 +352,6 @@ final class LivePCMConverter {
         convert(buffer)
     }
 
-    /// Pushes raw mono 16-bit little-endian PCM samples at the configured sample rate.
     func push(pcm16Mono samples: Data) {
         guard !isFinished else { return }
         let count = samples.count / MemoryLayout<Int16>.size
@@ -437,7 +386,6 @@ final class LivePCMConverter {
         }
     }
 
-    /// Delivers the audio still in the converter, then the last frame.
     func finish() {
         guard !isFinished else { return }
         isFinished = true
@@ -450,7 +398,6 @@ final class LivePCMConverter {
         }
     }
 
-    /// `nil` ends the stream.
     private func convert(_ buffer: AVAudioPCMBuffer?) {
         usedConverter = true
         let input = BufferCursor(buffer)
@@ -473,8 +420,6 @@ final class LivePCMConverter {
             let madeProgress = input.offset > beforeOffset || output.frameLength > 0
             let hasMoreInput = !input.isEmpty
             let outputFull = status == .haveData && output.frameLength == output.frameCapacity
-            // Keep draining while unread input remains or a full output buffer
-            // may have left converted audio behind.
             guard status != .error, madeProgress, (hasMoreInput || outputFull) else { return }
         }
     }
@@ -486,7 +431,6 @@ final class LivePCMConverter {
         if !heardSignal {
             heardSignal = samples.contains { $0 != 0 }
         }
-        // Already little-endian on every iPhone.
         appendBytes(UnsafeRawBufferPointer(samples))
     }
 
@@ -500,8 +444,6 @@ final class LivePCMConverter {
     }
 }
 
-/// Hands the converter frames from one buffer, respecting `inNumberOfPackets`
-/// so large buffers are never truncated by `AVAudioConverter`.
 private final class BufferCursor: @unchecked Sendable {
     private let buffer: AVAudioPCMBuffer?
     private(set) var offset: AVAudioFrameCount = 0

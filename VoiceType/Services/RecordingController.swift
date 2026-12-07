@@ -2,8 +2,6 @@
 import Foundation
 import UIKit
 
-/// Whether the VoiceType keyboard may use the microphone. The keyboard cannot
-/// ask for it, so the app does, once.
 enum MicrophoneAccess: Equatable {
     case undetermined
     case denied
@@ -18,8 +16,6 @@ enum MicrophoneAccess: Equatable {
     }
 }
 
-/// The keyboard records and transcribes by itself. The app keeps what it
-/// could not finish: saved recordings wait in History to be retried.
 @MainActor
 final class RecordingController: NSObject, ObservableObject {
     typealias PartialTranscriptHandler = @MainActor @Sendable (String) -> Void
@@ -30,16 +26,16 @@ final class RecordingController: NSObject, ObservableObject {
     @Published private(set) var retryingTranscriptionID: UUID?
     @Published private(set) var retryErrorMessage: String?
     @Published private(set) var lastTranscript = SharedTranscriptStore.latest
-    /// What the service has heard so far in the History recording being
-    /// retried. A preview only: raw provider text, never inserted or saved.
     @Published private(set) var retryPartialTranscript = ""
 
     private var transcriptionBackgroundTasks: [UUID: UIBackgroundTaskIdentifier] = [:]
     private var recoveryDirectoryOverride: URL?
     private lazy var recoveryQueue = RecordingRecoveryQueue(directory: failedRecordingDirectory)
-    /// Where the keyboard leaves clips it recorded.
     var keyboardClipInbox: KeyboardClipInbox? = .shared
+    var recoverJournals: @Sendable (KeyboardClipInbox) -> Int = { $0.recoverJournals() }
+    private var journalRecovery: Task<Void, Never>?
     private weak var recoveryAccount: AccountStore?
+    private var recoverySessionID: UUID?
     private var historyRetryTask: Task<Void, Never>?
     private var historyRetryWatchdog: Task<Void, Never>?
     private var historyRetryExecutionID: UUID?
@@ -60,9 +56,6 @@ final class RecordingController: NSObject, ObservableObject {
         restoreFailedTranscription()
     }
 
-    /// A retry works on a copy of the saved recording and removes it when it
-    /// ends. An app ended mid-retry leaves the copy behind, where signing
-    /// out would not reach it: none is in use when the app starts.
     static func removeLeftoverRetryCopies(in directory: URL) {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.lastPathComponent.hasPrefix(retryCopyPrefix) {
@@ -95,8 +88,6 @@ final class RecordingController: NSObject, ObservableObject {
         if microphoneAccess != access { microphoneAccess = access }
     }
 
-    /// Shows the system prompt the first time. The keyboard records under
-    /// this permission.
     func requestMicrophoneAccess() async {
         if let permissionRequest {
             microphoneAccess = await permissionRequest() ? .granted : .denied
@@ -109,16 +100,25 @@ final class RecordingController: NSObject, ObservableObject {
     }
 
     func reconcileFailedTranscription(account: AccountStore) {
+        let sessionChanged = recoverySessionID != nil && recoverySessionID != account.sessionID
         recoveryAccount = account
+        recoverySessionID = account.sessionID
+        if sessionChanged || !account.isSignedIn {
+            retryErrorMessage = nil
+        }
         if let retrySession = historyRetrySessionID,
            !account.matchesSession(retrySession, token: historyRetryToken) {
             cancelHistoryRetry()
         }
         guard account.isSignedIn else {
-            if account.shouldDiscardPendingRecording {
-                discardAllFailedTranscriptions()
+            if account.shouldDiscardPendingRecording, discardAllFailedTranscriptions() {
                 keyboardClipInbox?.removeAll()
+                account.pendingRecordingDiscarded()
             }
+            publishFailedTranscriptions()
+            return
+        }
+        guard !account.userID.isEmpty else {
             publishFailedTranscriptions()
             return
         }
@@ -128,11 +128,10 @@ final class RecordingController: NSObject, ObservableObject {
         publishFailedTranscriptions()
     }
 
-    /// The account changed. Saved recordings follow the account's own rule;
-    /// a retry for the previous session stops.
     func cancel(discardFailed: Bool = true) {
+        retryErrorMessage = nil
         if discardFailed, let account = recoveryAccount, !account.isSignedIn, account.shouldDiscardPendingRecording {
-            discardAllFailedTranscriptions()
+            _ = discardAllFailedTranscriptions()
         }
         if let account = historyRetryAccount, let sessionID = historyRetrySessionID,
            !account.matchesSession(sessionID, token: historyRetryToken) { cancelHistoryRetry() }
@@ -143,22 +142,30 @@ final class RecordingController: NSObject, ObservableObject {
             .appendingPathComponent("PendingTranscription", isDirectory: true)
     }
 
-    /// Clips the keyboard recorded and could not finish, because
-    /// the upload failed or iOS ended the keyboard first. They join the saved
-    /// recordings in History, where a retry reuses the clip's request ID.
     private func adoptKeyboardClips(userID: String) {
-        guard let inbox = keyboardClipInbox else { return }
-        // A keyboard iOS ended while it recorded left its audio as it was
-        // heard; it becomes a saved clip like any other.
-        inbox.recoverJournals()
+        guard !userID.isEmpty, let inbox = keyboardClipInbox else { return }
+        recoverJournalsInBackground(inbox)
         inbox.sweep()
         for clip in inbox.clips() where clip.userID != userID { inbox.remove(clip.requestID) }
-        for clip in inbox.abandoned() {
+        for clip in inbox.abandoned() where clip.userID == userID {
             let recording = RecoverableRecording(
                 fileURL: inbox.audioURL(for: clip.requestID), duration: clip.duration, clipStartTime: nil,
                 requestID: clip.requestID, userID: clip.userID, createdAt: clip.createdAt, context: clip.context
             )
             if recoveryQueue.save(recording) { inbox.remove(clip.requestID) }
+        }
+    }
+
+    private func recoverJournalsInBackground(_ inbox: KeyboardClipInbox) {
+        guard journalRecovery == nil, !inbox.journalIDs().isEmpty else { return }
+        let recover = recoverJournals
+        journalRecovery = Task { [weak self] in
+            let recovered = await Task.detached(priority: .utility) { recover(inbox) }.value
+            guard let self else { return }
+            self.journalRecovery = nil
+            if recovered > 0, let account = self.recoveryAccount {
+                self.reconcileFailedTranscription(account: account)
+            }
         }
     }
 
@@ -189,19 +196,22 @@ final class RecordingController: NSObject, ObservableObject {
         (error as? BackendClientError)?.isNoSpeech == true
     }
 
-    /// A silent clip fails the same way on every retry, and each retry pays the
-    /// provider again. Delete it instead of keeping it in History. If deletion
-    /// fails, the clip shows in History like any other failure.
     private func discardSilentRecording(id: UUID) {
         try? recoveryQueue.remove(id: id)
         publishFailedTranscriptions()
     }
 
-    private func discardAllFailedTranscriptions() {
+    @discardableResult
+    private func discardAllFailedTranscriptions() -> Bool {
         cancelHistoryRetry()
-        do { try recoveryQueue.removeAll() }
-        catch { retryErrorMessage = "Saved audio could not be deleted. Free some storage and try again." }
-        publishFailedTranscriptions()
+        defer { publishFailedTranscriptions() }
+        do {
+            try recoveryQueue.removeAll()
+            return true
+        } catch {
+            retryErrorMessage = "Saved audio could not be deleted. Free some storage and try again."
+            return false
+        }
     }
 
     private func restoreFailedTranscription() {
@@ -294,8 +304,6 @@ final class RecordingController: NSObject, ObservableObject {
                 self.retryPartialTranscript = text
             }
             guard isCurrentHistoryRetry(executionID, account: account, sessionID: sessionID, token: token) else { return }
-            // A retried clip belongs in History, not in the field the keyboard
-            // is typing into now.
             let text = DictationPreferencesStore.applyingCorrections(to: response.transcript, userID: recording.userID)
             SharedTranscriptStore.appendHistory(TranscriptSnapshot(id: response.id, text: text,
                 createdAt: recording.createdAt, chargeText: response.charge.formatted))
@@ -304,9 +312,13 @@ final class RecordingController: NSObject, ObservableObject {
             catch { retryErrorMessage = "Transcription finished, but its saved audio could not be removed." }
         } catch {
             guard isCurrentHistoryRetry(executionID, account: account, sessionID: sessionID, token: token) else { return }
+            if case BackendClientError.httpError(status: 401, message: _, context: .general, code: _) = error {
+                account.signOut(preservePendingRecording: true)
+                account.errorMessage = error.localizedDescription
+                return
+            }
             if Self.isNoSpeech(error) {
                 discardSilentRecording(id: recording.requestID)
-                // A silent clip is still charged, so the balance shown has changed.
                 account.scheduleBalanceRefresh()
             }
             retryErrorMessage = error.localizedDescription
@@ -331,9 +343,6 @@ final class RecordingController: NSObject, ObservableObject {
         retryPartialTranscript = ""
     }
 
-    /// Streams partial text to `onPartial` when the selected model and mode
-    /// support it. Waits while the service finishes an earlier upload of the
-    /// same recording, and then returns its transcript.
     private func transcribe(fileURL: URL, duration: TimeInterval, token: String, requestID: UUID,
                             onPartial: @escaping PartialTranscriptHandler) async throws -> TranscriptionResponse {
         if let transcriptionRequest { return try await transcriptionRequest(fileURL, duration, token, requestID, onPartial) }
@@ -364,8 +373,6 @@ final class RecordingController: NSObject, ObservableObject {
     }
 
     private static let maximumTranscriptionWait: TimeInterval = 600
-    /// How long a retry waits for an earlier upload of the same recording
-    /// that the service is still finishing.
     private static let earlierAttemptPatience: TimeInterval = 40
 
     private func exportClip(sourceURL: URL, outputURL: URL, start: TimeInterval, duration: TimeInterval) async throws {

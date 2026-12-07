@@ -14,6 +14,12 @@ A fix is not done until its failure path has a test that fails without it: the
 caller going away mid-request, the same request arriving twice, storage refusing
 a write, the account changing while work is in flight.
 
+## Code carries no comments
+
+Write no comments in code: no `#`, `//`, `///`, `/* */` or `<!-- -->` in
+Swift, Objective-C, Python, shell, YAML, HTML, CSS or JavaScript. Python
+docstrings may stay. `tests/test_no_comments.py` checks every tracked file.
+
 ## Rules no test enforces
 
 - People pay for what they use and nothing else. Audio the provider processed is

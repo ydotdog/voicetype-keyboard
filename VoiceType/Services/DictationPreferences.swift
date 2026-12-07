@@ -1,7 +1,6 @@
 import Foundation
 import NaturalLanguage
 
-/// Language tags describe output intent; Chinese script is deliberately explicit.
 enum DictationLanguage: String, Codable, CaseIterable, Identifiable {
     case simplifiedChinese = "zh-Hans", traditionalChinese = "zh-Hant"
     case english = "en", japanese = "ja", korean = "ko", spanish = "es"
@@ -34,14 +33,9 @@ enum DictationLanguage: String, Codable, CaseIterable, Identifiable {
     var isChinese: Bool { self == .simplifiedChinese || self == .traditionalChinese }
 }
 
-/// How a recording becomes text. The keyboard follows the same choice.
 enum TranscriptionMode: String, Codable, CaseIterable, Identifiable {
-    /// Uploads the recording when it stops; the text arrives all at once.
     case afterRecording = "after_recording"
-    /// Uploads the recording when it stops; the text appears as it is transcribed.
     case streaming
-    /// Sends the audio while the user speaks; the text appears as they speak.
-    /// Recordings are uploaded instead when live transcription can't be used.
     case live
     var id: String { rawValue }
 }
@@ -49,8 +43,6 @@ enum TranscriptionMode: String, Codable, CaseIterable, Identifiable {
 struct DictationContext: Codable, Equatable {
     var languages: [String] = []
     var vocabulary: [String] = []
-    /// The model chosen when the recording was made, so a retry is
-    /// transcribed and billed the same way. `nil` uses the service default.
     var model: String?
     static let empty = DictationContext()
 }
@@ -59,8 +51,6 @@ struct PersonalVocabularyWord: Codable, Identifiable, Equatable {
     var id: String { DictationPreferences.key(text) }
     let text: String
     let learned: Bool
-    /// Misheard spellings replaced with `text` in new transcripts, newest
-    /// first. They stay on this device and are never sent as hints.
     var heardAs: [String] = []
 }
 
@@ -80,12 +70,8 @@ struct DictationPreferences: Codable, Equatable {
     var languages: [DictationLanguage] = []
     var learnFromCorrections = true
     var words: [PersonalVocabularyWord] = []
-    /// A model from the service catalog; `nil` follows the service default.
-    /// Recordings that are uploaded use it, including a live recording the
-    /// service couldn't take.
     var model: String?
     var mode: TranscriptionMode = .streaming
-    /// A live model from the service catalog; `nil` follows the service default.
     var liveModel: String?
 
     var languageSummary: String {
@@ -99,9 +85,6 @@ struct DictationPreferences: Codable, Equatable {
         languages.append(language)
     }
 
-    /// Saves a spelling and, optionally, a misheard form it should replace.
-    /// A spelling saved as its own word is never rewritten into another, and
-    /// the newest correction owns a misheard form.
     @discardableResult
     mutating func remember(_ raw: String, learned: Bool = false, heardAs rawHeard: String? = nil) -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -128,7 +111,6 @@ struct DictationPreferences: Codable, Equatable {
         return true
     }
 
-    /// Adds a misheard form to a saved word; false when it can't be used.
     @discardableResult
     mutating func teach(_ rawHeard: String, to id: PersonalVocabularyWord.ID) -> Bool {
         guard let word = words.first(where: { $0.id == id }) else { return false }
@@ -144,8 +126,6 @@ struct DictationPreferences: Codable, Equatable {
     }
 
     var context: DictationContext {
-        // Bound request size (the service counts code points) and keep the
-        // most recently taught terms first.
         var remaining = 1500
         let hints = words.prefix(50).compactMap { word -> String? in
             let size = word.text.unicodeScalars.count
@@ -156,9 +136,6 @@ struct DictationPreferences: Codable, Equatable {
         return DictationContext(languages: languages.map(\.rawValue), vocabulary: hints, model: model)
     }
 
-    /// Replaces misheard forms the user taught with the saved spelling. A
-    /// match has to start and end on a word boundary, so 工月 inside 加工月饼
-    /// is left alone.
     func applyingCorrections(
         to text: String,
         segmenter: (String) -> [Range<String.Index>] = DictationPreferences.wordRanges(in:)
@@ -176,7 +153,6 @@ struct DictationPreferences: Codable, Equatable {
             if edges == nil { edges = Self.segmentEdges(text, segmenter) }
             return edges?.contains(index.utf16Offset(in: text)) == true
         }
-        // One UTF-16 copy keeps a search per rule fast on long transcripts.
         let haystack = NSString(string: text)
         var matches: [(range: Range<String.Index>, written: String)] = []
         for rule in rules {
@@ -206,9 +182,6 @@ struct DictationPreferences: Codable, Equatable {
         return result
     }
 
-    /// Words worth remembering from an edit the user saved. Everyday words are
-    /// left out, and a misheard form is only replaced automatically when it
-    /// isn't an everyday word itself (or is a multi-word name or term).
     func correctionSuggestions(
         original: String, edited: String,
         segmenter: (String) -> [Range<String.Index>] = DictationPreferences.wordRanges(in:),
@@ -225,7 +198,6 @@ struct DictationPreferences: Codable, Equatable {
             if names == nil { names = nameRanges(edited) }
             if let name = names?.first(where: { $0.lowerBound <= writtenRange.lowerBound && writtenRange.upperBound <= $0.upperBound }),
                name.lowerBound.samePosition(in: edited) != nil, name.upperBound.samePosition(in: edited) != nil {
-                // Learn the whole name: 龚月 → 龚玥 rather than 月 → 玥.
                 let before = edited[name.lowerBound..<writtenRange.lowerBound]
                 let after = edited[writtenRange.upperBound..<name.upperBound]
                 if original[..<heardRange.lowerBound].hasSuffix(before), original[heardRange.upperBound...].hasPrefix(after) {
@@ -241,8 +213,6 @@ struct DictationPreferences: Codable, Equatable {
             }
             let written = String(edited[writtenRange]), heard = String(original[heardRange])
             guard Self.isValidEntry(written), heard.count <= 40, !Self.isMachineText(writtenRange, in: edited) else { continue }
-            // Case, spacing and punctuation fixes aren't words to learn, but
-            // GitHub or VoiceType spelled with inner capitals is.
             if Self.lettersAndNumbers(heard) == Self.lettersAndNumbers(written), !Self.hasInternalCapitals(written) { continue }
             let termCased = Self.isTermCased(written, atSentenceStart: Self.isSentenceStart(edited, at: writtenRange.lowerBound))
             let heardWords = heard.split(whereSeparator: \.isWhitespace).count
@@ -253,8 +223,6 @@ struct DictationPreferences: Codable, Equatable {
             if !canReplace, writtenIsCommon == true, !isName, !termCased { continue }
             if let saved = words.first(where: { $0.id == Self.key(written) }), saved.text == written,
                !canReplace || saved.heardAs.contains(heard) { continue }
-            // In scripts written without spaces, fixing characters that don't
-            // form a word is almost always a misheard name or term (曲周 → 衢州).
             let fixesUnspacedNonWord = canReplace && !(heard + written).contains { Self.wordClass($0) == .spaced }
             let suggestion = CorrectionSuggestion(written: written, heard: canReplace ? heard : nil,
                                                   isSelected: isName || termCased || writtenIsCommon == false || fixesUnspacedNonWord)
@@ -267,7 +235,6 @@ struct DictationPreferences: Codable, Equatable {
 }
 
 extension DictationPreferences {
-    /// One unreadable field shouldn't erase the rest of a user's settings.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         languages = (try? values.decodeIfPresent([String].self, forKey: .languages))?
@@ -290,8 +257,6 @@ extension DictationPreferences {
         text.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
 
-    /// A saved spelling: one line of 2–40 characters with a letter, within
-    /// the limits the service accepts.
     static func isValidEntry(_ text: String) -> Bool {
         (2...40).contains(text.count) && text.unicodeScalars.count <= 80
             && !text.contains(where: \.isNewline) && !text.contains("<") && !text.contains(">")
@@ -299,7 +264,6 @@ extension DictationPreferences {
             && !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
     }
 
-    /// A misheard form: a short phrase of up to three words.
     static func isValidVariant(_ heard: String, of text: String) -> Bool {
         heard != text && (2...40).contains(heard.count) && !heard.contains(where: \.isNewline)
             && !heard.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
@@ -313,8 +277,6 @@ extension DictationPreferences {
         return tokenizer.tokens(for: text.startIndex..<text.endIndex)
     }
 
-    /// Named-entity recognition depends on optional system language
-    /// resources, so suggestions also work when nothing is recognized.
     static func recognizedNames(in text: String) -> [Range<String.Index>] {
         let tagger = NLTagger(tagSchemes: [.nameType])
         tagger.string = text
@@ -331,8 +293,6 @@ extension DictationPreferences {
 
     fileprivate enum WordClass { case separator, spaced, unspaced }
 
-    /// Scripts written without spaces between words, where word edges come
-    /// from the system segmenter.
     private static let unspacedScripts: [ClosedRange<UInt32>] = [
         0x0E00...0x0EFF, 0x1000...0x109F, 0x1780...0x17FF, 0x2E80...0x2FDF, 0x3005...0x3007,
         0x3021...0x3029, 0x3040...0x30FF, 0x31F0...0x31FF, 0x3400...0x4DBF, 0x4E00...0x9FFF,
@@ -345,7 +305,6 @@ extension DictationPreferences {
         return unspacedScripts.contains { $0.contains(scalar.value) } ? .unspaced : .spaced
     }
 
-    /// Letters as the service counts them (general category L).
     fileprivate static func isLetter(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.properties.generalCategory {
         case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: true
@@ -357,7 +316,6 @@ extension DictationPreferences {
         Set(segmenter(text).flatMap { [$0.lowerBound.utf16Offset(in: text), $0.upperBound.utf16Offset(in: text)] })
     }
 
-    /// URLs, e-mail addresses, file names and code keep their spelling.
     private static func isMachineText(_ range: Range<String.Index>, in text: String) -> Bool {
         func extends(_ character: Character) -> Bool { !character.isWhitespace && wordClass(character) != .unspaced }
         var start = range.lowerBound, end = range.upperBound
@@ -373,8 +331,6 @@ extension DictationPreferences {
         return first.uppercased() + written.dropFirst()
     }
 
-    /// Splits text for comparison: punctuation and spaces stand alone, words
-    /// in spaced scripts stay whole, and unspaced runs follow the segmenter.
     private static func lexicalTokens(_ text: String, segmenter: (String) -> [Range<String.Index>]) -> [Range<String.Index>] {
         var edges: Set<Int>?
         var tokens: [Range<String.Index>] = []
@@ -407,13 +363,9 @@ extension DictationPreferences {
         return tokens
     }
 
-    /// The spans that differ between two texts, aligned on words, with shared
-    /// unspaced characters and edge punctuation trimmed. Only short spans
-    /// with new text are returned.
     private static func changedSpans(
         from original: String, to edited: String, segmenter: (String) -> [Range<String.Index>]
     ) -> [(heard: Range<String.Index>, written: Range<String.Index>)] {
-        // Spaces aren't compared, so "voice type" → "VoiceType" stays one change.
         let oldTokens = lexicalTokens(original, segmenter: segmenter).filter { !original[$0].allSatisfy(\.isWhitespace) }
         let newTokens = lexicalTokens(edited, segmenter: segmenter).filter { !edited[$0].allSatisfy(\.isWhitespace) }
         var removed = Set<Int>(), inserted = Set<Int>()
@@ -456,8 +408,6 @@ extension DictationPreferences {
         while lead < old.count, lead < new.count, old[lead] == new[lead], wordClass(new[lead]) != .spaced { lead += 1 }
         while trail < old.count - lead, trail < new.count - lead, old[old.count - 1 - trail] == new[new.count - 1 - trail],
               wordClass(new[new.count - 1 - trail]) != .spaced { trail += 1 }
-        // Keep a neighbouring character around a one-character fix inside a
-        // word, so 张伟 → 张炜 is learned whole rather than 伟 → 炜.
         if old.count - lead - trail == 1, new.count - lead - trail == 1,
            wordClass(old[lead]) == .unspaced, wordClass(new[lead]) == .unspaced {
             if lead > 0, wordClass(new[lead - 1]) == .unspaced { lead -= 1 }
@@ -475,9 +425,6 @@ extension DictationPreferences {
                 writtenStart..<edited.index(writtenStart, offsetBy: newEnd - newStart))
     }
 
-    /// The segmenter splits a Chinese name it doesn't know into single
-    /// characters, so a one-character fix takes in the single-character nouns
-    /// beside it: 龚月 → 龚玥 rather than 月 → 玥.
     private static func joiningSingleCharacterNouns(
         _ heard: Range<String.Index>, in original: String, _ written: Range<String.Index>, in edited: String
     ) -> (heard: Range<String.Index>, written: Range<String.Index>)? {
@@ -486,7 +433,6 @@ extension DictationPreferences {
         var runStart = written.lowerBound, runEnd = written.upperBound
         while runStart > edited.startIndex, isHan(edited[edited.index(before: runStart)]) { runStart = edited.index(before: runStart) }
         while runEnd < edited.endIndex, isHan(edited[runEnd]) { runEnd = edited.index(after: runEnd) }
-        // Word classes are only tagged in simplified script.
         let run = String(edited[runStart..<runEnd])
         let simplified = run.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? run
         guard simplified.count == run.count else { return nil }
@@ -521,8 +467,6 @@ extension DictationPreferences {
         text.split(whereSeparator: \.isWhitespace).contains { $0.dropFirst().contains(where: \.isUppercase) }
     }
 
-    /// Capitalized like a name or product: inner capitals, letters with
-    /// digits, or a capital that isn't explained by the start of a sentence.
     private static func isTermCased(_ text: String, atSentenceStart: Bool) -> Bool {
         if hasInternalCapitals(text) { return true }
         if text.contains(where: \.isNumber), text.contains(where: { $0.isLetter && wordClass($0) == .spaced }) { return true }
@@ -548,18 +492,12 @@ extension DictationPreferences {
 }
 
 struct CorrectionSuggestion: Identifiable, Equatable {
-    /// The spelling the user wrote.
     let written: String
-    /// What the transcript said instead, when it is safe to replace it in
-    /// new transcripts.
     let heard: String?
     var isSelected: Bool
     var id: String { DictationPreferences.key(written) + "→" + DictationPreferences.key(heard ?? "") }
 }
 
-/// Everyday words from the system's word lists, or for Han text without a
-/// list, from the system segmenter. `nil` means neither can tell, so callers
-/// stay conservative.
 private struct CommonWords {
     private static let latinLanguages: Set<String> = [
         "en", "es", "fr", "de", "pt", "it", "id", "vi", "tr", "nl", "ca", "cs", "da", "fi",
@@ -603,10 +541,7 @@ private struct CommonWords {
             candidates = hanLanguages
             let simplified = word.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? word
             if simplified != word { forms.append(simplified) }
-            // The system tags Chinese word classes, not Japanese ones.
             readings = hanLanguages.map { $0 == "ja" ? .unknown : Self.reading(simplified) }
-            // Grammar words appear in ordinary sentences, so a spelling made
-            // with them (在见 for 再见) is never a misheard name.
             if readings.contains(.grammar) { return true }
         } else if letters.allSatisfy({ $0.value < 0x250 || (0x1E00...0x1EFF).contains($0.value) }) {
             candidates = latinLanguages
@@ -622,13 +557,10 @@ private struct CommonWords {
             }
         }
         guard missingList else { return false }
-        // Without a word list, the segmenter still tells a word it knows
-        // (衢州) from characters it can't join into one (工月).
         if readings.contains(.word) { return true }
         return !readings.isEmpty && readings.allSatisfy { $0 == .unjoined } ? false : nil
     }
 
-    /// How the system segmenter reads a run of Han characters.
     private enum HanReading { case word, unjoined, grammar, unknown }
 
     private static let grammarClasses: Set<NLTag> = [
@@ -657,7 +589,6 @@ private struct CommonWords {
     }
 }
 
-/// System word lists, loaded once per language. `nil` when the OS has none.
 private final class EmbeddingVocabulary: @unchecked Sendable {
     static let shared = EmbeddingVocabulary()
     private let lock = NSLock()
@@ -698,8 +629,6 @@ enum DictationPreferencesStore {
     }
     fileprivate static func mirroredKey(_ userID: String) -> String { key(userID) }
 
-    /// Hints for a new recording. A model the service no longer lists falls
-    /// back to the service default instead of failing the request.
     static func context(userID: String, defaults: UserDefaults = .standard) -> DictationContext {
         var context = load(userID: userID, defaults: defaults).context
         if let model = context.model,
@@ -709,16 +638,10 @@ enum DictationPreferencesStore {
         return context
     }
 
-    /// The live model for a new recording, or nil when it is uploaded: the
-    /// user chose an upload mode, or the service doesn't offer live
-    /// transcription. A live model the service no longer lists falls back to
-    /// its default.
     static func liveModel(userID: String, defaults: UserDefaults = .standard) -> String? {
         load(userID: userID, defaults: defaults).resolvedLiveModel(in: TranscriptionModelCatalogStore.load(defaults: defaults))
     }
 
-    /// Saved fixes keep applying when learning is turned off; the setting
-    /// only stops new suggestions.
     static func applyingCorrections(to text: String, userID: String, defaults: UserDefaults = .standard) -> String {
         load(userID: userID, defaults: defaults).applyingCorrections(to: text)
     }
@@ -745,7 +668,6 @@ enum TranscriptionModelCatalogStore {
         KeyboardDictationMirror.copy(key, from: defaults)
     }
     fileprivate static let mirroredKey = key
-    /// Keeps the last catalog when the service can't be reached.
     @discardableResult
     static func refresh(defaults: UserDefaults = .standard) async -> TranscriptionModelCatalog? {
         do {
@@ -758,10 +680,6 @@ enum TranscriptionModelCatalogStore {
     }
 }
 
-/// The keyboard transcribes by itself when the app isn't holding the
-/// microphone for it. It can't read the app's own defaults, so the app keeps a
-/// copy of the dictation settings and the model catalog in the shared
-/// container, under the same keys. The keyboard only reads them.
 @MainActor
 enum KeyboardDictationMirror {
     static var defaults: UserDefaults? { UserDefaults(suiteName: AppConstants.appGroup) }
@@ -775,7 +693,6 @@ enum KeyboardDictationMirror {
         }
     }
 
-    /// Covers settings saved before the keyboard could transcribe by itself.
     static func sync(userID: String) {
         guard !userID.isEmpty else { return }
         copy(DictationPreferencesStore.mirroredKey(userID), from: .standard)

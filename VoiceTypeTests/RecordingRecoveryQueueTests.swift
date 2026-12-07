@@ -44,7 +44,6 @@ struct RecordingRecoveryQueueTests {
         let unread = try recording(in: root)
         #expect(queue.save(listed))
         #expect(queue.save(unread))
-        // Its record cannot be read at this launch.
         let record = directory.appendingPathComponent(unread.requestID.uuidString).appendingPathComponent("recording.json")
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: record.path)
         let launched = RecordingRecoveryQueue(directory: directory)
@@ -54,7 +53,6 @@ struct RecordingRecoveryQueueTests {
         try launched.remove(id: listed.requestID)
 
         #expect(RecordingRecoveryQueue(directory: directory).recordings.keys.map { $0 } == [unread.requestID])
-        // With nothing left in it, the folder goes.
         try RecordingRecoveryQueue(directory: directory).remove(id: unread.requestID)
         #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
@@ -96,7 +94,6 @@ struct RecordingRecoveryQueueTests {
         #expect(RecordingRecoveryQueue(directory: directory).recordings[first.requestID] != nil)
         diskFull = false
         #expect(queue.save(second))
-        // Saving a volatile original cannot delete the file about to be uploaded.
         #expect(FileManager.default.fileExists(atPath: second.fileURL.path))
         #expect(RecordingRecoveryQueue(directory: directory).recordings.count == 2)
     }

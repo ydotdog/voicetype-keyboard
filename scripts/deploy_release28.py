@@ -50,7 +50,6 @@ def execute(release):
     run(['docker','run','--rm','--network','none','--cap-drop','ALL','--security-opt','no-new-privileges',
          '-v',str(release)+':/qa:ro','-w','/qa','voicetype-qa:release28','python','-m','pytest','-q','-p','no:cacheprovider','backend/tests','tests'],log=release/'pytest.private.log')
     print('Container backend and shared regression tests passed.',flush=True)
-    # Fresh isolated Postgres; no production credentials or volumes supplied.
     qa_name='voicetype-release-qa28-'+secrets.token_hex(5)
     qa_id=run(['docker','run','-d','--rm','--name',qa_name,'--network','none','--memory','512m','--tmpfs','/var/lib/postgresql/data:rw,size=256m',
         '-e','POSTGRES_HOST_AUTH_METHOD=trust','-e','POSTGRES_USER=qa','-e','POSTGRES_DB=voicetype_release_qa_28',pg['Image']]).decode().strip()
@@ -84,7 +83,6 @@ def execute(release):
     verifier=module(release/'scripts/verify_backup_restore20.py','restore_verifier')
     verifier.DUMP=backup/'database.dump'; verifier.DUMP_SHA=hashlib.sha256(verifier.DUMP.read_bytes()).hexdigest(); verifier.verify()
     print('Production database backup restored and compared successfully.',flush=True)
-    # One-time owner credentials. Retain all existing sensitive configuration.
     settings={line.split('=',1)[0].strip():line.split('=',1)[1].strip() for line in ENV.read_text().splitlines() if '=' in line and not line.startswith('#')}
     additions={}
     for key,value in {'ADMIN_SESSION_SECRET':secrets.token_urlsafe(48),'ADMIN_ORIGIN':'https://voicetype.y.dog',
@@ -98,7 +96,6 @@ def execute(release):
     contents=ENV.read_text().rstrip()+'\n'+''.join(k+"='"+v+"'\n" for k,v in additions.items())
     temp=ENV.with_name('backend.env.release28'); private(temp,contents.encode()); os.replace(temp,ENV)
     provider=BASE/'data/provider'; provider.mkdir(mode=0o700,exist_ok=True); os.chown(provider,10001,10001)
-    # Install the reviewed files without deleting unrelated service sources.
     for relative in manifest:
         source=release/relative; target=APP/relative; target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(source,target)

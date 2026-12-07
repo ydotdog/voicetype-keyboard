@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import VoiceType
 
@@ -66,6 +67,64 @@ struct PendingRecordingOwnershipTests {
         #expect(relaunched.failedTranscriptionDuration == 42)
     }
 
+    @Test func aSignOutTheAppEndedBeforeFinishingStillDiscardsAudioAfterRelaunch() throws {
+        let saved = try seedRecording()
+        defer { try? FileManager.default.removeItem(at: saved.directory) }
+        let account = AccountStore()
+        account.apply(auth: auth(userID: ownerID))
+        let recorder = RecordingController(recoveryDirectory: saved.directory)
+        recorder.keyboardClipInbox = nil
+        recorder.reconcileFailedTranscription(account: account)
+        #expect(recorder.hasFailedTranscription)
+        account.signOut()
+
+        let relaunchedAccount = AccountStore()
+        defer { relaunchedAccount.signOut() }
+        #expect(relaunchedAccount.shouldDiscardPendingRecording)
+        let relaunched = RecordingController(recoveryDirectory: saved.directory)
+        relaunched.keyboardClipInbox = nil
+        relaunched.reconcileFailedTranscription(account: relaunchedAccount)
+        #expect(RecordingRecoveryQueue(directory: saved.directory).recordings.isEmpty)
+        #expect(!AccountStore().shouldDiscardPendingRecording)
+
+        relaunchedAccount.apply(auth: auth(userID: ownerID))
+        relaunched.reconcileFailedTranscription(account: relaunchedAccount)
+        #expect(!relaunched.hasFailedTranscription)
+    }
+
+    @Test func aRecordingTheKeyboardWasEndedDuringIsEncodedAwayFromTheMainThread() async throws {
+        let saved = try seedRecording()
+        defer { try? FileManager.default.removeItem(at: saved.directory) }
+        try FileManager.default.removeItem(at: saved.directory.appendingPathComponent("recording.json"))
+        let inbox = KeyboardClipInbox(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("journal-inbox-\(UUID().uuidString)", isDirectory: true))
+        defer { inbox.removeAll() }
+        let id = UUID()
+        let journal = try inbox.beginJournal(for: KeyboardClip(
+            requestID: id, userID: ownerID, duration: 0, createdAt: Date(), context: .empty,
+            state: .uploading, updatedAt: Date()
+        ), sampleRate: 16_000)
+        try journal.append(Data(count: 32_000))
+        inbox.touchJournal(id, at: Date().addingTimeInterval(-3600))
+
+        let account = AccountStore()
+        defer { account.signOut() }
+        account.apply(auth: auth(userID: ownerID))
+        let recorder = RecordingController(recoveryDirectory: saved.directory)
+        recorder.keyboardClipInbox = inbox
+        let ranOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        recorder.recoverJournals = { inbox in
+            ranOnMain.withLock { $0 = Thread.isMainThread }
+            return inbox.recoverJournals()
+        }
+        recorder.reconcileFailedTranscription(account: account)
+        for _ in 0..<500 where !recorder.failedTranscriptions.contains(where: { $0.id == id }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(recorder.failedTranscriptions.contains { $0.id == id })
+        #expect(ranOnMain.withLock { $0 } == false)
+    }
+
     @Test func differentOwnerAndExplicitSignOutDiscardRetainedAudio() throws {
         let account = AccountStore()
         defer { account.signOut() }
@@ -100,5 +159,42 @@ struct PendingRecordingOwnershipTests {
         let retainedAudio = try savedAudio(in: saved.directory)
         #expect(FileManager.default.fileExists(atPath: retainedAudio.path))
         #expect(recorder.retryingTranscriptionID == nil)
+    }
+
+    @Test func reconcileWithEmptyUserIDPreservesSavedRecordingsUntilProfileLoads() throws {
+        let saved = try seedRecording()
+        defer { try? FileManager.default.removeItem(at: saved.directory) }
+        let inboxDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("empty-uid-inbox-\(UUID().uuidString)", isDirectory: true)
+        let inbox = KeyboardClipInbox(directory: inboxDir)
+        defer { try? FileManager.default.removeItem(at: inboxDir) }
+        let clipID = UUID()
+        let clipSource = FileManager.default.temporaryDirectory.appendingPathComponent("clip-\(clipID).m4a")
+        try Data("keyboard clip bytes".utf8).write(to: clipSource)
+        _ = try inbox.store(audioAt: clipSource, clip: KeyboardClip(
+            requestID: clipID, userID: ownerID, duration: 5, createdAt: Date(),
+            context: .empty, state: .failed, updatedAt: Date()
+        ))
+
+        let account = AccountStore()
+        defer { account.signOut() }
+        account.apply(auth: auth(userID: ownerID))
+        UserDefaults.standard.removeObject(forKey: "accountUserID")
+        let reinstalled = AccountStore()
+        #expect(reinstalled.isSignedIn)
+        #expect(reinstalled.userID.isEmpty)
+
+        let recorder = RecordingController(recoveryDirectory: saved.directory)
+        recorder.keyboardClipInbox = inbox
+        recorder.reconcileFailedTranscription(account: reinstalled)
+
+        #expect(!recorder.hasFailedTranscription)
+        #expect(FileManager.default.fileExists(atPath: try savedAudio(in: saved.directory).path))
+        #expect(inbox.clip(clipID) != nil)
+
+        reinstalled.apply(auth: auth(userID: ownerID))
+        recorder.reconcileFailedTranscription(account: reinstalled)
+        #expect(recorder.failedTranscriptions.count == 2)
+        #expect(recorder.failedTranscriptions.contains { $0.id == clipID })
     }
 }

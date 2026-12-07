@@ -77,7 +77,6 @@ struct DictationSettingsView: View {
                         Button("Add", action: addWord)
                             .disabled(newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    // Without this the separator starts under the Add button.
                     .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                     if let validationMessage {
                         Text(validationMessage).font(.footnote).foregroundStyle(AppTheme.coral)
@@ -140,7 +139,6 @@ private struct VocabularyWordRow: View {
     }
 }
 
-/// One saved spelling and the misheard forms it replaces.
 private struct VocabularyWordView: View {
     @Binding var preferences: DictationPreferences
     let id: PersonalVocabularyWord.ID
@@ -224,7 +222,6 @@ struct TranscriptCorrectionView: View {
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
 
-    /// `draft` opens with edited text already in place.
     init(snapshot: TranscriptSnapshot, userID: String, draft: String? = nil, onSave: @escaping () -> Void) {
         self.snapshot = snapshot
         self.userID = userID
@@ -299,7 +296,6 @@ struct TranscriptCorrectionView: View {
             preferences.correctionSuggestions(original: original, edited: edited)
         }.value
         guard !Task.isCancelled else { return }
-        // Keep the user's choices while they continue editing.
         let choices = Dictionary(suggestions.map { ($0.id, $0.isSelected) }, uniquingKeysWith: { first, _ in first })
         suggestions = found.map { suggestion in
             var suggestion = suggestion
@@ -331,16 +327,12 @@ struct TranscriptCorrectionView: View {
         }
         let updated = TranscriptSnapshot(id: snapshot.id, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                                          createdAt: snapshot.createdAt, chargeText: snapshot.chargeText)
-        // Never republish latest: doing so could insert an edited old clip in an unrelated field.
         SharedTranscriptStore.update(updated)
         onSave()
         dismiss()
     }
 }
 
-/// Lets the user choose how recordings become text, and the models that do
-/// it: a live model while they speak, and an upload model for every other
-/// recording, including a live one the service couldn't take.
 struct TranscriptionModelSettingsView: View {
     let userID: String
     private let refreshCatalog: @MainActor () async -> TranscriptionModelCatalog?
@@ -436,8 +428,6 @@ struct TranscriptionModelSettingsView: View {
         }
     }
 
-    /// A choice the service no longer lists is treated as Automatic, as it is
-    /// when recording.
     private var effectiveSelection: String? {
         guard let selection, catalog?.models.contains(where: { $0.id == selection }) == true else { return nil }
         return selection
@@ -449,7 +439,6 @@ struct TranscriptionModelSettingsView: View {
         return liveSelection
     }
 
-    /// Hidden while the first catalog loads, so it doesn't flash.
     private var modeNote: String? {
         guard catalog != nil || !isLoading else { return nil }
         return Self.note(for: mode, model: effectiveSelection, in: catalog)
@@ -473,7 +462,6 @@ struct TranscriptionModelSettingsView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    /// Saves one choice and keeps the other preferences as they are.
     private func update(_ change: (inout DictationPreferences) -> Void) {
         var preferences = DictationPreferencesStore.load(userID: userID)
         change(&preferences)
@@ -505,15 +493,11 @@ struct TranscriptionModelSettingsView: View {
 
     static let liveFooter = "About 3 MB a minute. Audio sent is charged even if you cancel. If Live can't finish, the recording is also uploaded and charged with the model below. OpenAI may keep live audio for up to 30 days."
 
-    /// The live models a new recording can use, or nil when it will be
-    /// uploaded instead, as `DictationPreferences.resolvedLiveModel` decides.
     static func offeredLive(in catalog: TranscriptionModelCatalog?) -> RealtimeTranscriptionCatalog? {
         guard let live = catalog?.realtime, live.available, !live.models.isEmpty else { return nil }
         return live
     }
 
-    /// What happens instead when the chosen mode can't work as its caption
-    /// says; nil when it can.
     static func note(for mode: TranscriptionMode, model: String?, in catalog: TranscriptionModelCatalog?) -> String? {
         var notes: [String] = []
         var streams = mode == .streaming
@@ -562,8 +546,6 @@ struct TranscriptionModelSettingsView: View {
     }
 }
 
-/// Home's shortcut to the choices in Settings → Transcription mode & model:
-/// each row names what new recordings use and opens a menu to change it.
 struct TranscriptionQuickSettings: View {
     private typealias Settings = TranscriptionModelSettingsView
 
@@ -633,8 +615,6 @@ struct TranscriptionQuickSettings: View {
         }
         .tint(AppTheme.accentDeep)
         .onAppear(perform: reload)
-        // Settings edits the same choices, and the model list is saved when it
-        // refreshes; both land in the standard defaults.
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
             .receive(on: RunLoop.main)) { _ in reload() }
         .task {
@@ -677,7 +657,6 @@ struct TranscriptionQuickSettings: View {
 
     private func rowValue(_ value: String) -> some View {
         HStack(spacing: 6) {
-            // A narrow row keeps the model's name and drops the "Auto" before it.
             ViewThatFits(in: .horizontal) {
                 Text(value)
                 Text(value.hasPrefix(Self.automaticPrefix) ? String(value.dropFirst(Self.automaticPrefix.count)) : value)
@@ -690,7 +669,6 @@ struct TranscriptionQuickSettings: View {
         .foregroundStyle(AppTheme.secondary)
     }
 
-    /// A menu item with a checkmark on the current choice.
     private func item(
         _ title: String, detail: String, isSelected: Bool, change: @escaping (inout DictationPreferences) -> Void
     ) -> some View {
@@ -700,7 +678,6 @@ struct TranscriptionQuickSettings: View {
         }
     }
 
-    /// Saves one choice and keeps the other preferences as they are.
     private func update(_ change: (inout DictationPreferences) -> Void) {
         var latest = DictationPreferencesStore.load(userID: userID)
         change(&latest)
@@ -714,8 +691,6 @@ struct TranscriptionQuickSettings: View {
         if let saved = TranscriptionModelCatalogStore.load(), saved != catalog { catalog = saved }
     }
 
-    /// The chosen upload model, or nil for Automatic. A choice the service no
-    /// longer lists is Automatic, as it is when recording.
     static func selection(_ preferences: DictationPreferences, in catalog: TranscriptionModelCatalog?) -> String? {
         guard let model = preferences.model, catalog?.models.contains(where: { $0.id == model }) == true else { return nil }
         return model
@@ -729,7 +704,6 @@ struct TranscriptionQuickSettings: View {
 
     private static let automaticPrefix = "Auto · "
 
-    /// Names the model uploads use; Automatic also names the model it means.
     static func modelSummary(_ preferences: DictationPreferences, in catalog: TranscriptionModelCatalog?) -> String {
         guard let catalog else { return "Automatic" }
         if let id = selection(preferences, in: catalog), let model = catalog.models.first(where: { $0.id == id }) {

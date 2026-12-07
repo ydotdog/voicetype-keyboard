@@ -15,7 +15,6 @@ LANGUAGES = {
 }
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 OTHER_CJK = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
-# Protect machine-readable spans before script/punctuation normalization.
 PROTECTED = re.compile(
     r"```[\s\S]*?```|`[^`\n]+`|(?:https?://|www\.)[^\s\u3000-\u303f\uff00-\uffef]+"
     r"|[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+\.[A-Za-z]{2,}"
@@ -32,7 +31,6 @@ def parse_context(preferred_languages=None, vocabulary=None):
         try:
             result = json.loads(raw)
         except (TypeError, ValueError, RecursionError):
-            # Thousands of nested brackets fit in the length limit and exhaust the parser's stack.
             raise HTTPException(422, f"{label} must be a JSON list.")
         if not isinstance(result, list) or len(result) > limit or any(not isinstance(x, str) for x in result):
             raise HTTPException(422, f"Invalid {label}.")
@@ -75,8 +73,6 @@ def provider_hints(context, legacy_language=None):
     return language, "\n".join(parts) or None
 
 
-# Regional codes the provider documents for Chinese; the written script is
-# still enforced afterwards by normalize_transcript.
 PROVIDER_LANGUAGE_CODES = {"zh-Hans": "zh-cn", "zh-Hant": "zh-tw"}
 LEGACY_LANGUAGE = re.compile(r"[a-z]{2}|zh-(?:cn|tw|hk)")
 
@@ -90,7 +86,6 @@ def multilingual_hints(context, legacy_language=None):
         codes = [legacy]
     chinese = next((x for x in languages if x.startswith("zh-")), None)
     keywords = [converter(chinese).convert(word) for word in words] if chinese else list(words)
-    # Vocabulary travels as keywords, so the prompt carries only the style guidance.
     _, prompt = provider_hints({"languages": languages, "vocabulary": []})
     return codes, list(dict.fromkeys(keywords)), prompt
 
@@ -102,13 +97,12 @@ def converter(script):
 
 def normalize_transcript(text, languages=()):
     script = next((x for x in languages if x.startswith("zh-")), None)
-    if not HAN.search(text) or OTHER_CJK.search(text) and not script:
+    if not HAN.search(text):
         return text
     if languages and not script:
         return text
     protected = []
     def protect(match):
-        # A sentence-ending dot after a URL isn't part of the URL.
         value = match.group()
         suffix = ""
         if value.startswith(("http://", "https://", "www.")):
@@ -118,7 +112,6 @@ def normalize_transcript(text, languages=()):
     safe = PROTECTED.sub(protect, text)
     safe = re.sub(r'"([^"\n]*[\u3400-\u9fff][^"\n]*)"',
                   lambda m: m.group() if OTHER_CJK.search(m.group()) else "“" + m.group(1) + "”", safe)
-    # Work sentence by sentence so adjacent English sentences retain their style.
     def punctuate(match):
         sentence = match.group()
         if not HAN.search(sentence) or OTHER_CJK.search(sentence):

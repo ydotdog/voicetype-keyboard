@@ -119,7 +119,7 @@ class AppStoreConnectClient:
             print(f"[dry-run] {method.upper()} {path}")
             if json_body is not None:
                 print_jsonish(json_body)
-            return DummyResponse(200, {"data": {"id": "dry-run"}})  # type: ignore[return-value]
+            return DummyResponse(200, {"data": {"id": "dry-run"}})
 
         response = self.http.request(
             method,
