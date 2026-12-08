@@ -64,6 +64,7 @@ def configure_qa_process(database_url: str) -> None:
         "JWT_SECRET": secrets.token_urlsafe(32),
         "APPLE_AUTH_DEV_BYPASS": "true",
         "ALLOW_DEV_CREDIT": "true",
+        "ALLOW_TEST_SWITCHES_ON_POSTGRES": "true",
         "DEV_CREDIT_SHARED_SECRET": "",
         "STOREKIT_VERIFICATION_MODE": "development",
         "ALLOW_UNVERIFIED_STOREKIT_JWS": "true",

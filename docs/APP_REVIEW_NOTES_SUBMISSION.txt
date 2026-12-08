@@ -14,7 +14,7 @@ TEST ON IPHONE OR IPAD
 2. On Home, allow the microphone when asked. Home then shows that the microphone is allowed.
 3. VoiceType's setup screens link to the right place. By hand: device Settings > Apps > VoiceType > Keyboards, turn on VoiceType, then turn on Allow Full Access. (Settings > General > Keyboard > Keyboards > Add New Keyboard also works.)
 4. In an editable Apple Note, select VoiceType using the globe/input-mode control.
-5. Tap the keyboard microphone, speak a short sentence, then tap the waveform to finish. Holding the microphone and letting go also finishes the clip. Keep the same text field open until the text is inserted.
+5. Tap the keyboard microphone, speak a short sentence, then tap the waveform to finish. Holding the microphone and letting go also finishes the clip. Keep the same text field open until the text is inserted; if the field changes first, the text is not typed into the new field and is saved in History instead.
 6. Return to VoiceType. The transcript is also available in History.
 
 USER CONTROL

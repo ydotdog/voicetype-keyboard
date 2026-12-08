@@ -1,6 +1,6 @@
 # VoiceType Privacy Policy
 
-_Last updated: 2026-12-05_
+_Last updated: 2026-12-07_
 
 VoiceType is provided by Apeonwheels Inc. ("we"). The app turns your speech into text. This policy explains what
 we collect, why, who processes it, and how you can delete it.
@@ -13,7 +13,8 @@ Public URL: https://apeonwheels.com/voicetype/privacy/
 - **We do not keep your audio.** Our server passes each clip to an AI transcription
   provider and discards it. How long a provider keeps what it receives is set by
   that provider's own policy, described under "AI transcription providers".
-- The keyboard has no letter keys. It does not see or send what you type.
+- What you type on the VoiceType keyboard goes straight into the text field. It is
+  never stored or sent.
 - We do **not** track you across other apps or websites, show ads, or sell your data.
 - You can delete your account in the app at any time (Settings → Delete account).
 
@@ -45,7 +46,9 @@ the background.
 
 The clip is sent over an encrypted connection to our server, which forwards it to
 an AI transcription provider solely to produce the text. The text comes back to
-the keyboard, which inserts it into the text field you are using.
+the keyboard, which inserts it into the text field where you started the clip. If
+you move to a different text field during the clip, the finished text is not
+typed into the new field; it is saved in History in the app instead.
 
 You choose how a clip becomes text in Settings → Transcription mode & model:
 
@@ -107,9 +110,11 @@ We do not integrate advertising or analytics SDKs.
   is recording. Only those clips are sent for transcription.
 - **Keyboard Full Access:** iOS requires Full Access before a keyboard can use
   the network or the microphone. VoiceType needs it to record your clip, send it
-  for transcription, and read your sign-in session and dictation settings. The
-  VoiceType keyboard has no letter keys and does not send what you type or the
-  text already in a field. It reads the clipboard only when you tap Paste.
+  for transcription, and read your sign-in session and dictation settings. With
+  Full Access on, the VoiceType keyboard is a dictation keyboard with no letter
+  keys. With Full Access off, it is a typing keyboard that has no network access
+  and cannot dictate. Either way, VoiceType does not store or send what you type
+  or the text already in a field. It reads the clipboard only when you tap Paste.
 
 ## Language preferences and personal vocabulary
 

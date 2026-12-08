@@ -24,7 +24,7 @@ PAY ONLY FOR WHAT YOU USE
 
 PRIVATE BY DESIGN
 • The microphone is on only while you dictate. Nothing is recorded between clips.
-• VoiceType has no letter keys, so it cannot see what you type.
+• What you type on the VoiceType keyboard goes straight into the text field. It is never stored or sent.
 • We do not keep your audio. Clips are sent to our server and to OpenAI to be transcribed; the privacy policy explains how each is handled.
 • No ads and no tracking.
 

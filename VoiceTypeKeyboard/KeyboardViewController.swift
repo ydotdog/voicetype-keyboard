@@ -1054,7 +1054,6 @@ class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
     private func stopClip() {
         guard localPhase == .starting || localPhase == .recording else { return }
         updateDocumentContext()
-        localInsertionDocumentIdentifier = activeDocumentIdentifier
         localDictation?.finish()
     }
 

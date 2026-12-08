@@ -576,3 +576,147 @@ def test_retryable_storekit_verification_failure_returns_503(tmp_path, monkeypat
     with pytest.raises(main.HTTPException) as notif_err:
         main.verify_storekit_notification(fake_jws({"notificationType": "REFUND"}))
     assert notif_err.value.status_code == 503
+
+
+def ledger_rows(main, user):
+    with main.db() as conn:
+        return sorted((row[0], row[1]) for row in conn.execute(
+            "SELECT kind, amount_usd_micros FROM credit_ledger WHERE user_id = ?", (user["payload"]["user"]["id"],)))
+
+
+def test_refund_during_a_live_clip_leaves_the_audio_sent_to_be_charged_once(tmp_path, monkeypatch):
+    """Whether the refund or the settlement of the interrupted clip comes first,
+    the audio already sent is charged once and the refund takes only the rest."""
+    for refund_first in (True, False):
+        (tmp_path / str(refund_first)).mkdir()
+        main = load_main(tmp_path / str(refund_first), monkeypatch)
+        with TestClient(main.app) as client:
+            user = auth(client, "alice")
+            payload = purchase_payload(main, user)
+            deliver_purchase(client, user, payload)
+            hold_credit(main, user, 500_000, used=297_000)
+            verified_event(main, monkeypatch, payload)
+            if refund_first:
+                assert notify(client).status_code == 200
+        with TestClient(main.app) as client:
+            if not refund_first:
+                assert notify(client).status_code == 200
+            assert balance(client, user) == 0
+        assert ledger_rows(main, user) == [
+            ("storekit_purchase", 990_000), ("storekit_refund", -693_000), ("transcription", -297_000)]
+        with main.db() as conn:
+            assert main.ledger_balance_for_user(conn, user["payload"]["user"]["id"]) == 0
+
+
+def test_refund_during_a_live_clip_keeps_the_audio_sent_since_the_last_meter_save(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    model = next(iter(main.REALTIME_PRICING))
+    relay = type("Relay", (), {"forwarded_seconds": 600.0, "text": type("Text", (), {"usage_seconds": 600.0})()})()
+    sent = main.realtime_cost(model, 600.0, minimum=False)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        hold_credit(main, user, 500_000, used=1)
+        main._realtime_sessions["live"] = {"user_id": user["payload"]["user"]["id"], "reservation_id": "hold-500000",
+                                           "model": model, "relay": relay}
+        try:
+            verified_event(main, monkeypatch, payload)
+            assert notify(client).status_code == 200
+        finally:
+            main._realtime_sessions.pop("live", None)
+        with main.db() as conn:
+            assert main.ledger_balance_for_user(conn, user["payload"]["user"]["id"]) == sent
+
+
+def refund_holds(main):
+    with main.db() as conn:
+        return conn.execute("SELECT transaction_id, amount_usd_micros FROM storekit_refund_holds").fetchall()
+
+
+@pytest.mark.parametrize("stale_kind", ["REFUND_DECLINED", "REFUND_REVERSED", "REFUND"])
+def test_stale_refund_decision_does_not_release_credit_held_for_a_newer_refund_request(tmp_path, monkeypatch, stale_kind):
+    """A decline, refund or reversal signed before the current consumption request
+    is acknowledged but leaves that request's hold in place."""
+    main = load_main(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST", signed_date=3000)
+        assert notify(client).json() == {"ok": True, "answered": True}
+        assert balance(client, user) == 0
+        verified_event(main, monkeypatch, payload, kind=stale_kind, signed_date=2000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 0
+        assert len(refund_holds(main)) == 1
+        verified_event(main, monkeypatch, payload, kind="REFUND_DECLINED", signed_date=4000)
+        assert notify(client).status_code == 200
+        assert refund_holds(main) == []
+
+
+def test_refund_decline_signed_after_the_request_releases_its_hold(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST", signed_date=3000)
+        notify(client)
+        assert balance(client, user) == 0
+        verified_event(main, monkeypatch, payload, kind="REFUND_DECLINED", signed_date=3000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 990_000
+        assert refund_holds(main) == []
+
+
+def test_older_consumption_request_arriving_late_does_not_replace_a_newer_hold(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: sent.append(answer) or True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST", signed_date=3000)
+        notify(client)
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST", signed_date=1000)
+        assert notify(client).status_code == 200
+        verified_event(main, monkeypatch, payload, kind="REFUND_DECLINED", signed_date=2000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 0
+        assert len(refund_holds(main)) == 1
+
+
+def test_refund_hold_saved_before_holds_had_a_signed_date_is_kept_and_migrated(tmp_path, monkeypatch):
+    main = load_main(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "send_refund_consumption", lambda tx, env, answer: True)
+    with TestClient(main.app) as client:
+        user = auth(client, "alice")
+        payload = purchase_payload(main, user)
+        deliver_purchase(client, user, payload)
+        with main.db() as conn:
+            conn.execute("DROP TABLE storekit_refund_holds")
+            conn.execute("CREATE TABLE storekit_refund_holds (transaction_id TEXT PRIMARY KEY, "
+                         "user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+                         "amount_usd_micros BIGINT NOT NULL, created_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO storekit_refund_holds VALUES (?, ?, ?, ?)",
+                         ("refund-tx", user["payload"]["user"]["id"], 990_000, main.utc_now()))
+    with TestClient(main.app) as client:
+        main.init_db()
+        with main.db() as conn:
+            assert [tuple(r) for r in conn.execute("SELECT amount_usd_micros, signed_date FROM storekit_refund_holds")] == [
+                (990_000, None)]
+        assert balance(client, user) == 0
+        verified_event(main, monkeypatch, payload, kind="REFUND_DECLINED", signed_date=1000)
+        assert notify(client).status_code == 200
+        assert balance(client, user) == 990_000
+        assert refund_holds(main) == []
+        verified_event(main, monkeypatch, payload, kind="CONSUMPTION_REQUEST", signed_date=2000)
+        assert notify(client).json() == {"ok": True, "answered": True}
+        with main.db() as conn:
+            assert [tuple(r) for r in conn.execute("SELECT amount_usd_micros, signed_date FROM storekit_refund_holds")] == [
+                (990_000, 2000)]
+        assert balance(client, user) == 0

@@ -25,6 +25,7 @@ struct KeyboardClipInbox: Sendable {
     var read: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
     var writeRecord: @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
     var beforeMovingIn: @Sendable () -> Void = {}
+    var moveItem: @Sendable (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
     var excludeFromBackup: @Sendable (URL) throws -> Void = { url in
         var url = url
         var values = URLResourceValues()
@@ -77,7 +78,8 @@ struct KeyboardClipInbox: Sendable {
             beforeMovingIn()
             try moveIn(staged, to: folder, id: clip.requestID)
         } catch {
-            if case .clip = record(in: folder), isPresent(audioURL(for: clip.requestID)) == true {
+            if case .clip = record(in: folder), isPresent(audioURL(for: clip.requestID)) == true,
+               isPresent(staged.appendingPathComponent("audio.m4a")) == false, isPresent(source) == false {
                 return audioURL(for: clip.requestID)
             }
             try? files.moveItem(at: staged.appendingPathComponent("audio.m4a"), to: source)
@@ -94,19 +96,40 @@ struct KeyboardClipInbox: Sendable {
     private func moveIn(_ staged: URL, to folder: URL, id: UUID) throws {
         let files = FileManager.default
         let aside = replaced.appendingPathComponent(id.uuidString, isDirectory: true)
-        try? files.removeItem(at: aside)
         if isPresent(folder) != false {
+            try? files.removeItem(at: aside)
             try files.createDirectory(at: replaced, withIntermediateDirectories: true)
-            try files.moveItem(at: folder, to: aside)
+            try moveItem(folder, aside)
+            try? files.setAttributes([.modificationDate: Date()], ofItemAtPath: aside.path)
         }
         do {
-            try files.moveItem(at: staged, to: folder)
+            try moveItem(staged, folder)
         } catch {
-            if isPresent(folder) == false { try? files.moveItem(at: aside, to: folder) }
-            try? files.removeItem(at: aside)
+            if isPresent(folder) == false { try? moveItem(aside, folder) }
+            if isPresent(folder) == true { try? files.removeItem(at: aside) }
             throw error
         }
         try? files.removeItem(at: aside)
+    }
+
+    private func recoverReplaced(at now: Date) {
+        let files = FileManager.default
+        for aside in folders(in: replaced) {
+            guard let id = UUID(uuidString: aside.lastPathComponent) else {
+                try? files.removeItem(at: aside)
+                continue
+            }
+            guard let moved = created(aside), abs(now.timeIntervalSince(moved)) > Self.staleAfter else { continue }
+            switch isPresent(folder(id)) {
+            case false?:
+                try? files.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? moveItem(aside, folder(id))
+            case true?:
+                try? files.removeItem(at: aside)
+            default:
+                continue
+            }
+        }
     }
 
     func clip(_ id: UUID) -> KeyboardClip? {
@@ -300,6 +323,7 @@ struct KeyboardClipInbox: Sendable {
 
     private func recoverStaged(at now: Date = Date()) {
         let files = FileManager.default
+        recoverReplaced(at: now)
         for staged in folders(in: staging) {
             guard let id = UUID(uuidString: staged.lastPathComponent) else {
                 try? files.removeItem(at: staged)
@@ -330,7 +354,7 @@ struct KeyboardClipInbox: Sendable {
     }
 
     private func keepOutOfBackups() throws {
-        for url in [directory, staging, journals] where isPresent(url) != false {
+        for url in [directory, staging, journals, replaced] where isPresent(url) != false {
             try excludeFromBackup(url)
         }
     }

@@ -231,6 +231,71 @@ struct KeyboardLocalDictationTests {
         #expect(inbox.clips().map(\.requestID) == [kept])
     }
 
+    @Test func aRecordingBeingReplacedIsKeptWhenItCannotBePutBack() throws {
+        var inbox = Self.temporaryInbox()
+        defer { inbox.removeAll() }
+        let files = FileManager.default
+        let now = Date()
+        let id = try Self.addClip(to: inbox, at: now)
+        let folder = inbox.audioURL(for: id).deletingLastPathComponent().standardizedFileURL.path
+        inbox.moveItem = { source, destination in
+            if destination.standardizedFileURL.path == folder { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.moveItem(at: source, to: destination)
+        }
+
+        let audio = files.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+        try Data([4, 5, 6]).write(to: audio)
+        defer { try? files.removeItem(at: audio) }
+        #expect(throws: CocoaError.self) {
+            _ = try inbox.store(audioAt: audio, clip: KeyboardClip(
+                requestID: id, userID: "user-1", duration: 3, createdAt: now, context: .empty,
+                state: .failed, updatedAt: now
+            ))
+        }
+        #expect(try Data(contentsOf: audio) == Data([4, 5, 6]))
+        #expect(!files.fileExists(atPath: inbox.audioURL(for: id).path))
+
+        inbox.moveItem = { try FileManager.default.moveItem(at: $0, to: $1) }
+        inbox.sweep(at: now)
+        #expect(!files.fileExists(atPath: inbox.audioURL(for: id).path))
+        inbox.sweep(at: now.addingTimeInterval(KeyboardClipInbox.staleAfter + 1))
+        #expect(inbox.clips().map(\.requestID) == [id])
+        #expect(inbox.clip(id)?.duration == 2)
+        #expect(try Data(contentsOf: inbox.audioURL(for: id)) == Data([1, 2, 3]))
+    }
+
+    @Test func aRecordingThatCouldNotReplaceTheSavedOneIsHandedBackNotReportedAsSaved() throws {
+        var inbox = Self.temporaryInbox()
+        defer { inbox.removeAll() }
+        let files = FileManager.default
+        let now = Date()
+        let id = try Self.addClip(to: inbox, at: now)
+        let folder = inbox.audioURL(for: id).deletingLastPathComponent().standardizedFileURL.path
+        inbox.moveItem = { source, destination in
+            if destination.standardizedFileURL.path == folder, source.path.contains(".staging") {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try FileManager.default.moveItem(at: source, to: destination)
+        }
+
+        let audio = files.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+        try Data([4, 5, 6]).write(to: audio)
+        defer { try? files.removeItem(at: audio) }
+        #expect(throws: CocoaError.self) {
+            _ = try inbox.store(audioAt: audio, clip: KeyboardClip(
+                requestID: id, userID: "user-1", duration: 3, createdAt: now, context: .empty,
+                state: .failed, updatedAt: now
+            ))
+        }
+        #expect(try Data(contentsOf: audio) == Data([4, 5, 6]))
+        #expect(inbox.clip(id)?.duration == 2)
+        #expect(try Data(contentsOf: inbox.audioURL(for: id)) == Data([1, 2, 3]))
+        let staged = inbox.directory.deletingLastPathComponent()
+            .appendingPathComponent(inbox.directory.lastPathComponent + ".staging", isDirectory: true)
+            .appendingPathComponent(id.uuidString, isDirectory: true)
+        #expect(!files.fileExists(atPath: staged.path))
+    }
+
     @Test func refreshingTheSameAccountNeverTakesTheSessionFromTheKeyboard() throws {
         _ = try #require(UserDefaults(suiteName: AppConstants.appGroup))
         let previousOwner = KeyboardCredentialStore.owner
@@ -955,6 +1020,53 @@ struct KeyboardLocalDictationTests {
             try await waitUntil { action.accessibilityLabel == "Tap to speak" }
             #expect(fixture.published.map(\.text) == ["Corrected hello"])
             #expect(controller.proxy.documentText.isEmpty)
+        }
+    }
+
+    @Test func textOfAClipStartedInAnotherFieldStaysInHistory() async throws {
+        try await withKeyboard { controller, fixture in
+            controller.holdToTalkThreshold = 0
+            controller.proxy.insertText("A: ")
+            let action = try control("keyboard.primaryAction", in: controller)
+            action.sendActions(for: .touchDown)
+            fixture.capture.speak(seconds: 1)
+            controller.proxy.testDocumentIdentifier = UUID()
+            controller.proxy.documentText = "B: "
+            controller.textDidChange(nil)
+            action.sendActions(for: .touchUpInside)
+            try await waitUntil { fixture.isSettled && action.accessibilityLabel == "Tap to speak" }
+            #expect(fixture.published.map(\.text) == ["Corrected hello"])
+            #expect(controller.proxy.documentText == "B: ")
+            #expect(controller.proxy.insertedTexts == ["A: "])
+            #expect(controller.proxy.deleteCount == 0)
+        }
+    }
+
+    @Test func liveTextOfAClipStartedInAnotherFieldIsNeitherTypedNorDeletedThere() async throws {
+        try await withKeyboard { controller, fixture in
+            fixture.liveModel = "gpt-live-transcribe"
+            controller.holdToTalkThreshold = 0
+            controller.proxy.insertText("A: ")
+            let action = try control("keyboard.primaryAction", in: controller)
+            action.sendActions(for: .touchDown)
+            let live = try #require(fixture.liveTransports.first)
+            fixture.capture.speak(seconds: 1)
+            live.transport.deliver(#"{"type":"partial","text":"Hello"}"#)
+            try await waitUntil { controller.proxy.documentText == "A: Hello" }
+
+            controller.proxy.testDocumentIdentifier = UUID()
+            controller.proxy.documentText = "B: "
+            controller.textDidChange(nil)
+            live.transport.deliver(#"{"type":"partial","text":"Hello there"}"#)
+            action.sendActions(for: .touchUpInside)
+            try await waitUntil { live.transport.sentTexts.count == 2 }
+            live.transport.deliver(#"{"type":"partial","text":"Hello there again"}"#)
+            live.transport.deliver(Self.liveDoneJSON(id: "live-moved", transcript: "Hello there."))
+            try await waitUntil { !fixture.published.isEmpty && action.accessibilityLabel == "Tap to speak" }
+            #expect(fixture.published.map(\.text) == ["Corrected Hello there."])
+            #expect(controller.proxy.documentText == "B: ")
+            #expect(controller.proxy.insertedTexts == ["A: ", "Hello"])
+            #expect(controller.proxy.deleteCount == 0)
         }
     }
 
