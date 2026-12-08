@@ -22,9 +22,9 @@ VoiceType walks you through these steps the first time you open it. To do them b
 - **Tap** the microphone to start, speak, and tap again to finish.
 - Or **hold** the microphone while you speak and let go when you are done.
 
-Your words are inserted into the text field you are in. You do not leave the app you are typing in. A clip can be up to 10 minutes long. The microphone is on only while a clip is recording.
+Your words are inserted into the text field where you started the clip. You do not leave the app you are typing in. If you move to a different text field during the clip, the finished text is not typed into the new field; the keyboard shows "The text field changed — your text is in History", and you can copy the text from History in VoiceType. A clip can be up to 10 minutes long. The microphone is on only while a clip is recording.
 
-VoiceType has no letter keys. Use the globe key to switch back to your regular keyboard, and Paste, Return, and Delete on the VoiceType keyboard for quick edits.
+With Full Access on, VoiceType is a dictation keyboard with no letter keys. Use the globe key to switch back to your regular keyboard, and Paste, Return, and Delete on the VoiceType keyboard for quick edits. With Full Access off, VoiceType is a typing keyboard with letters, numbers, and symbols, and dictation is unavailable. What you type on the VoiceType keyboard goes straight into the text field and is never stored or sent.
 
 ## Transcription modes
 
@@ -32,7 +32,7 @@ Choose a mode in VoiceType → **Settings → Transcription mode & model**:
 
 - **After recording** — text appears when you stop.
 - **Streaming** — text streams in after you stop. This is the default.
-- **Live** — text appears as you talk. Live costs more and uses about 3 MB of data a minute. Live is charged for every second of audio it sends, however the clip ends, including when you cancel. If Live cannot finish a clip, the recording is uploaded so you still get your text. You pay for that recording once: whichever of the Live audio and the upload costs more.
+- **Live** — text appears as you talk. Live costs more and uses about 3 MB of data a minute. Live is charged for every second of audio it sends, however the clip ends, including when you cancel. If Live cannot finish a clip, the recording is uploaded so you still get your text. You pay for that recording once: whichever of the Live audio and the upload costs more. If a Live clip fails after its audio was charged, the text it already typed stays in the field and the recording is saved in History so you can retry.
 
 ## If dictation does not work
 
@@ -74,9 +74,9 @@ Open VoiceType → **Settings → Delete account** and confirm. This removes the
 
 **设置**：打开 VoiceType，使用 Apple 登录并允许麦克风。然后在系统「设置 → App → VoiceType → 键盘」中打开 VoiceType，并打开「允许完全访问」。在任意输入框长按地球键，选择 VoiceType。
 
-**听写**：点一下麦克风开始说话，再点一下结束；也可以按住说话，松开结束。文字会直接输入到当前输入框，不需要离开正在使用的 App。只有在录音时麦克风才会打开，单次最长 10 分钟。
+**听写**：点一下麦克风开始说话，再点一下结束；也可以按住说话，松开结束。文字会输入到开始录音时所在的输入框，不需要离开正在使用的 App。如果录音期间切换到了其他输入框，文字不会输入到新的输入框，而是保存在 VoiceType 的 History 中。只有在录音时麦克风才会打开，单次最长 10 分钟。
 
-**模式**：在 VoiceType 的 Settings → Transcription mode & model 中选择。After recording 是说完后出字；Streaming 是说完后逐步出字（默认）；Live 是边说边出字，价格更高，已发送的音频无论录音如何结束（包括取消）都会计费；Live 无法完成时会改为上传整段录音以保证出字，同一段录音只收一次费：取 Live 已发送音频与上传两者中较高的那个。
+**模式**：在 VoiceType 的 Settings → Transcription mode & model 中选择。After recording 是说完后出字；Streaming 是说完后逐步出字（默认）；Live 是边说边出字，价格更高，已发送的音频无论录音如何结束（包括取消）都会计费；Live 无法完成时会改为上传整段录音以保证出字，同一段录音只收一次费：取 Live 已发送音频与上传两者中较高的那个。如果 Live 录音在音频已计费后失败，已经输入的文字会保留，录音会保存在 History 中，可以重试。
 
 **余额与退款**：按实际处理的音频时长计费，即使录音中没有识别到语音也会计费；因网络等原因未能处理的录音不计费，可在 History 中重试。通过 App Store 购买点数包，没有订阅，不会自动续费，点数不会过期。退款由 Apple 受理和决定，我们会向 Apple 说明点数包已使用的比例，请求只退还未使用的部分。余额不会低于零。
 

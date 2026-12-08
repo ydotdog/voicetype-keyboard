@@ -28,6 +28,7 @@ API_BASE = "https://api.appstoreconnect.apple.com"
 DEFAULT_APP_ID = "6776679139"
 DEFAULT_PRIVATE_KEY_DIR = Path.home() / ".appstoreconnect" / "private_keys"
 USA_TERRITORY_ID = "USA"
+EXCLUDED_TERRITORY_IDS = frozenset({"CHN"})
 
 
 @dataclass(frozen=True)
@@ -293,10 +294,9 @@ def ensure_iap(
 
 def get_territory_ids(client: AppStoreConnectClient) -> list[str]:
     territories = client.paged_get("/v1/territories", params={"limit": 200})
-    ids = [item["id"] for item in territories]
-    if USA_TERRITORY_ID not in ids:
-        ids.append(USA_TERRITORY_ID)
-    return sorted(set(ids))
+    ids = {item["id"] for item in territories}
+    ids.add(USA_TERRITORY_ID)
+    return sorted(ids - EXCLUDED_TERRITORY_IDS)
 
 
 def ensure_availability(
@@ -304,10 +304,13 @@ def ensure_availability(
     iap_id: str,
     territory_ids: list[str],
 ) -> None:
+    excluded = EXCLUDED_TERRITORY_IDS.intersection(territory_ids)
+    if excluded:
+        raise AppStoreConnectError(f"Refusing to offer purchases in {sorted(excluded)}")
     payload = {
         "data": {
             "type": "inAppPurchaseAvailabilities",
-            "attributes": {"availableInNewTerritories": True},
+            "attributes": {"availableInNewTerritories": False},
             "relationships": {
                 "availableTerritories": {
                     "data": [
@@ -330,7 +333,7 @@ def ensure_availability(
     if response.status_code == 409:
         print(f"[availability] already configured for {iap_id}")
     else:
-        print(f"[availability] all territories for {iap_id}")
+        print(f"[availability] {len(territory_ids)} territories for {iap_id}")
 
 
 def ensure_localization(

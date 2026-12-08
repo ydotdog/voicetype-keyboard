@@ -10,8 +10,11 @@ build being submitted; earlier builds prove nothing about this one.
   third-party app: text appears in the field the clip started in. The app is
   never opened while dictating.
 - [ ] Live: text appears while speaking, the final text replaces the draft, a
-  failed or silent clip takes the draft back, and the ledger shows one Live
-  charge. Watch memory in the keyboard with Live running.
+  silent or discarded clip takes the draft back, a clip that fails after its
+  audio was charged keeps the text already typed and is saved in History, and
+  the ledger shows one Live charge. Switch field mid-clip: nothing is typed in
+  the new field and the text is in History. Watch memory in the keyboard with
+  Live running.
 - [ ] Microphone denied then allowed, Full Access off, secure text fields, apps
   that do not allow custom keyboards: each shows what to do next.
 - [ ] A phone call, Siri, a Bluetooth route change and locking the phone during
@@ -30,8 +33,10 @@ build being submitted; earlier builds prove nothing about this one.
   bought a pack, request a refund: the server still answers Apple.
 - [ ] Charging: a silent clip is charged and says "No speech detected — audio
   still charged"; a cancelled Live clip is charged for the seconds sent; a Live
-  clip that falls back to upload shows both charges; a provider failure is not
-  charged.
+  clip that falls back to upload is charged once, the dearer of the Live audio
+  and the upload: the ledger shows the Live seconds and then an upload line for
+  only the difference, which can be zero, so together they add up to that one
+  price, not to two full charges; a provider failure is not charged.
 - [ ] Restart the server during a Live clip: the audio sent appears in the
   ledger as "Live transcription (interrupted)" and the container stops within
   seconds with exit code 0.

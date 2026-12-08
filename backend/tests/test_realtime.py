@@ -1659,3 +1659,41 @@ def test_realtime_meter_stops_session_when_hold_was_removed(tmp_path, monkeypatc
         with pytest.raises(realtime.RealtimeError) as exc:
             asyncio.run(main.extend_realtime_hold(session, main.REALTIME_METER_SAVE_SECONDS + 1.0))
         assert exc.value.code == "superseded"
+
+
+@pytest.mark.parametrize("other_credit", [0, 10_000])
+def test_refund_during_a_live_clip_ends_it_once_the_credit_left_is_spent(tmp_path, monkeypatch, other_credit):
+    """A refund that takes credit cuts the clip's hold to what is left, so audio
+    sent after it is paid for out of other credit or not sent at all."""
+    from test_refunds import deliver_purchase, notify, purchase_payload, verified_event
+    main = load_realtime_main(tmp_path, monkeypatch)
+    provider = use_provider(monkeypatch, FakeProvider())
+    monkeypatch.setattr(realtime, "INGEST_BURST_SECONDS", 120)
+    before = 20
+    covered = max(main.realtime_cost(LIVE, before / 10, minimum=False), other_credit)
+    limit = next(n for n in range(before, 2000) if main.realtime_cost(LIVE, (n + 1) / 10, minimum=False) > covered)
+    with TestClient(main.app) as client:
+        alice = auth(client, "alice")
+        payload = purchase_payload(main, alice)
+        assert deliver_purchase(client, alice, payload).status_code == 200
+        if other_credit:
+            fund(client, alice, other_credit)
+        with connect(client, alice) as ws:
+            ready = begin(ws)
+            send_frames(ws, (LOUD,) * before)
+            wait_until(lambda: provider.session.audio_bytes == before * FRAME)
+            verified_event(main, monkeypatch, payload)
+            assert notify(client).status_code == 200
+            send_frames(ws, (LOUD,) * (limit - before + 5))
+            cancel(ws)
+            messages, code = read_until_close(ws, timeout=30)
+        wait_until(lambda: main._realtime_sessions == {})
+    processed = main.realtime_cost(LIVE, provider.session.audio_bytes / 48_000, minimum=False)
+    assert ledger(main) == ([(-processed, f"realtime:{ready['session_id']}")], NO_ROWS)
+    with main.db() as conn:
+        assert main.ledger_balance_for_user(conn, user_id(alice)) >= 0
+    assert (messages[-1], code) == ({"type": "error", "status": 402, "code": "credit_exhausted",
+                                     "detail": "Your credit ran out during this recording."}, 1008)
+    assert provider.session.audio_bytes == limit * FRAME
+    with main.db() as conn:
+        assert main.ledger_balance_for_user(conn, user_id(alice)) == covered - processed

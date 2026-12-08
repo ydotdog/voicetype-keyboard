@@ -3,6 +3,7 @@ in test_shared_transcript_store_runtime.py; avoid asserting exact Swift UI code 
 """
 import json
 import plistlib
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +61,61 @@ def test_privacy_manifests_do_not_declare_tracking():
         assert manifest['NSPrivacyTracking'] is False
         for api in manifest.get('NSPrivacyAccessedAPITypes', []):
             assert api['NSPrivacyAccessedAPITypeReasons']
+
+
+FILE_TIMESTAMP_API = re.compile(
+    r'\b(?:creationDate|modificationDate|contentModificationDate|fileModificationDate'
+    r'|creationDateKey|contentModificationDateKey|attributeModificationDateKey'
+    r'|NSFileCreationDate|NSFileModificationDate)\b'
+    r'|\b(?:stat|fstat|lstat|fstatat|getattrlist|getattrlistbulk|fgetattrlist|getattrlistat)\s*\('
+)
+
+
+def target_source_paths(target):
+    lines = (ROOT / 'project.yml').read_text().splitlines()
+    start = lines.index(f'  {target}:')
+    paths, in_sources = [], False
+    for line in lines[start + 1:]:
+        if line.startswith('  ') and not line.startswith('   '):
+            break
+        if line.startswith('    ') and not line.startswith('     '):
+            in_sources = line.strip() == 'sources:'
+            continue
+        match = re.match(r'\s+- path: (\S+)$', line)
+        if in_sources and match:
+            paths.append(ROOT / match.group(1))
+    return paths
+
+
+def target_code_files(target):
+    for path in target_source_paths(target):
+        candidates = [path] if path.is_file() else sorted(path.rglob('*'))
+        for candidate in candidates:
+            if candidate.suffix in ('.swift', '.m', '.c'):
+                yield candidate
+
+
+def declared_api_categories(manifest_path):
+    return {api['NSPrivacyAccessedAPIType'] for api in plist(manifest_path).get('NSPrivacyAccessedAPITypes', [])}
+
+
+def manifest_missing_file_timestamp(target, manifest_path):
+    users = [str(f.relative_to(ROOT)) for f in target_code_files(target) if FILE_TIMESTAMP_API.search(f.read_text())]
+    if users and 'NSPrivacyAccessedAPICategoryFileTimestamp' not in declared_api_categories(manifest_path):
+        return users
+    return []
+
+
+def test_targets_that_read_file_timestamps_declare_the_file_timestamp_api():
+    for target, manifest_path in (
+        ('VoiceType', 'VoiceType/PrivacyInfo.xcprivacy'),
+        ('VoiceTypeKeyboard', 'VoiceTypeKeyboard/PrivacyInfo.xcprivacy'),
+    ):
+        assert list(target_code_files(target))
+        assert manifest_missing_file_timestamp(target, manifest_path) == [], target
+        for api in plist(manifest_path).get('NSPrivacyAccessedAPITypes', []):
+            if api['NSPrivacyAccessedAPIType'] == 'NSPrivacyAccessedAPICategoryFileTimestamp':
+                assert api['NSPrivacyAccessedAPITypeReasons'] == ['C617.1']
 
 
 def test_resizable_ipad_declares_all_multitasking_orientations():

@@ -928,6 +928,7 @@ def ensure_schema_migrations(conn: Any) -> None:
         )
         """
     )
+    add_column_if_missing(conn, "storekit_refund_holds", "signed_date", "BIGINT")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS storekit_notification_events (
@@ -2597,23 +2598,67 @@ def storekit_transaction(
     )
 
 
+def release_refund_hold(conn: Any, transaction_id: str, signed_date: int) -> None:
+    """Releases the credit frozen for a refund request, unless the request is
+    newer than the notification: a late notice about an earlier round must not
+    free credit held for the round Apple is still deciding."""
+    execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ? AND COALESCE(signed_date, 0) <= ?",
+            (transaction_id, signed_date))
+
+
+def cover_live_holds(conn: Any, user_id: str, live_usage: dict[str, int]) -> dict[str, int]:
+    """Cuts the holds of the user's live sessions to what the ledger still covers
+    once credit was taken away, and returns the new amount of each cut hold.
+
+    Each keeps the audio it has sent, and the oldest get the spare credit first."""
+    spare = max(0, ledger_balance_for_user(conn, user_id) - usage_not_in_ledger(conn, user_id, live_usage=live_usage)
+                - refund_held_for_user(conn, user_id))
+    cuts: dict[str, int] = {}
+    for row in execute(conn, "SELECT id, amount_usd_micros, used_usd_micros FROM credit_reservations "
+                       "WHERE user_id = ? AND kind = 'realtime' AND created_at >= ? ORDER BY created_at",
+                       (user_id, reservation_cutoff_iso())).fetchall():
+        hold = row_to_dict(row)
+        used = max(int(hold["used_usd_micros"] or 0), live_usage.get(hold["id"], 0))
+        extra = min(spare, max(0, int(hold["amount_usd_micros"]) - used))
+        spare -= extra
+        if used + extra < int(hold["amount_usd_micros"]):
+            execute(conn, "UPDATE credit_reservations SET amount_usd_micros = ? WHERE id = ?", (used + extra, hold["id"]))
+            cuts[hold["id"]] = used + extra
+    return cuts
+
+
+def apply_live_hold_cuts(cuts: dict[str, int]) -> None:
+    """Brings running live sessions down to their cut holds. Must run on the event
+    loop, after the cut is committed: the next audio past the hold must then be
+    paid for from other credit or the session ends with credit_exhausted."""
+    for session in list(_realtime_sessions.values()):
+        if session["reservation_id"] in cuts:
+            session["held"] = min(session["held"], cuts[session["reservation_id"]])
+            session["holds_all_credit"] = True
+
+
 def apply_refund_state(conn: Any, *, event: dict[str, Any], transaction: dict[str, Any], user_id: str,
-                       previous: dict[str, Any], original_grant: int) -> Optional[dict[str, Any]]:
-    """Applies a REFUND or REFUND_REVERSED. Returns the response when the event changes nothing."""
+                       previous: dict[str, Any], original_grant: int,
+                       live_hold_cuts: Optional[dict[str, int]] = None) -> Optional[dict[str, Any]]:
+    """Applies a REFUND or REFUND_REVERSED. Returns the response when the event changes nothing.
+
+    Live holds cut because the refund took credit go into live_hold_cuts."""
     kind, transaction_id, product_id = event["notification_type"], transaction["transaction_id"], transaction["product_id"]
     if previous and previous["signed_date"] >= event["signed_date"]:
         return {"ok": True, "ignored": True}
     refunded = kind == "REFUND"
     previously_refunded = bool(previous.get("is_refunded"))
     taken = int(previous.get("refunded_usd_micros") or 0) if previously_refunded else 0
-    execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
+    release_refund_hold(conn, transaction_id, event["signed_date"])
     if original_grant > 0 and refunded != previously_refunded:
         if refunded:
             share = transaction.get("revocation_percentage")
             prorated = (transaction.get("revocation_type") == "REFUND_PRORATED"
                         and isinstance(share, int) and not isinstance(share, bool) and 0 <= share <= 100_000)
             owed = math.ceil(original_grant * share / 100_000) if prorated else original_grant
-            taken = min(owed, max(0, ledger_balance_for_user(conn, user_id)))
+            live_usage = call_on_event_loop(lambda: live_session_usage_for_user(user_id))
+            taken = min(owed, max(0, ledger_balance_for_user(conn, user_id)
+                                  - usage_not_in_ledger(conn, user_id, live_usage=live_usage)))
             if taken < owed:
                 logger.warning("storekit_refund_exceeds_remaining_credit", extra={
                     "user_id": user_id, "transaction_id": transaction_id,
@@ -2627,6 +2672,10 @@ def apply_refund_state(conn: Any, *, event: dict[str, Any], transaction: dict[st
                 kind="storekit_refund" if refunded else "storekit_refund_reversed",
                 description="App Store credit-pack refund" if refunded else "App Store refund reversed",
                 source_id=f"storekit-notification:{event['notification_id']}")
+        if refunded and taken:
+            cuts = cover_live_holds(conn, user_id, live_usage)
+            if live_hold_cuts is not None:
+                live_hold_cuts.update(cuts)
     execute(conn,
         "INSERT INTO storekit_refund_states (transaction_id, user_id, product_id, is_refunded, signed_date, refunded_usd_micros) "
         "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (transaction_id) DO UPDATE SET "
@@ -2657,6 +2706,7 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
     if kind == "REFUND" and transaction.get("revocation_date") is None:
         raise HTTPException(status_code=400, detail="Refund transaction is missing its revocation date.")
     account_token = str(transaction.get("app_account_token") or "").lower()
+    live_hold_cuts: dict[str, int] = {}
     if kind == "CONSUMPTION_REQUEST":
         with db() as conn:
             deleted = row_to_dict(execute(conn, "SELECT * FROM storekit_deleted_purchases WHERE transaction_id = ?",
@@ -2700,7 +2750,7 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
         if kind in {"CONSUMPTION_REQUEST", "REFUND_DECLINED"}:
             answer = None
             if kind == "REFUND_DECLINED":
-                execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
+                release_refund_hold(conn, transaction_id, event["signed_date"])
             elif original_grant > 0 and not previous.get("is_refunded"):
                 latest_decision = row_to_dict(execute(
                     conn,
@@ -2717,11 +2767,16 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
                     unused = ledger_balance_for_user(conn, user_id) - in_progress - refund_held_for_user(
                         conn, user_id, excluding_transaction_id=transaction_id)
                     answer = refund_consumption_answer(original_grant, unused)
-                    execute(conn, "DELETE FROM storekit_refund_holds WHERE transaction_id = ?", (transaction_id,))
-                    if answer["unused_usd_micros"]:
-                        execute(conn,
-                            "INSERT INTO storekit_refund_holds (transaction_id, user_id, amount_usd_micros, created_at) "
-                            "VALUES (?, ?, ?, ?)", (transaction_id, user_id, answer["unused_usd_micros"], utc_now()))
+                    newer_hold = execute(conn, "SELECT 1 FROM storekit_refund_holds "
+                                         "WHERE transaction_id = ? AND COALESCE(signed_date, 0) > ?",
+                                         (transaction_id, event["signed_date"])).fetchone()
+                    if not newer_hold:
+                        release_refund_hold(conn, transaction_id, event["signed_date"])
+                        if answer["unused_usd_micros"]:
+                            execute(conn,
+                                "INSERT INTO storekit_refund_holds (transaction_id, user_id, amount_usd_micros, created_at, signed_date) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (transaction_id, user_id, answer["unused_usd_micros"], utc_now(), event["signed_date"]))
             if answer is None:
                 execute(conn,
                     "INSERT INTO storekit_notification_events (notification_id, user_id, transaction_id, notification_type, signed_date, created_at) "
@@ -2730,9 +2785,15 @@ def storekit_notification(request: StoreKitNotificationRequest) -> dict[str, Any
                 return {"ok": True}
         else:
             ignored = apply_refund_state(conn, event=event, transaction=transaction, user_id=user_id,
-                                         previous=previous, original_grant=original_grant)
+                                         previous=previous, original_grant=original_grant,
+                                         live_hold_cuts=live_hold_cuts)
             if ignored:
                 return ignored
+    if live_hold_cuts:
+        try:
+            call_on_event_loop(lambda: apply_live_hold_cuts(live_hold_cuts))
+        except Exception:
+            logger.exception("realtime_hold_cut_failed", extra={"user_id": user_id})
     if kind == "CONSUMPTION_REQUEST":
         try:
             sent = send_refund_consumption(transaction_id, event["environment"], answer)

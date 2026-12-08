@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 enum SystemSettings {
-    static func open() {
+    @MainActor static func open() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
     }
@@ -241,7 +241,7 @@ struct KeyboardStepContent: View {
     var body: some View {
         StageStep(
             title: "Turn on the keyboard",
-            line: "VoiceType has no letter keys. It can’t see what you type."
+            line: "What you type on VoiceType is never stored or sent."
         ) {
             SettingsWalkthrough(fixedTime: isComplete ? SettingsDemo.stillTime : demoTime)
         } actions: {
